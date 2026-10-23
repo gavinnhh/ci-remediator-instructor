@@ -1,9 +1,6 @@
 import json
-import logging
 
 from fastapi import FastAPI, Request
-
-logger = logging.getLogger("ci_remediator")
 
 ACCEPTED_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
 
@@ -44,7 +41,7 @@ async def webhook(request: Request) -> dict[str, bool]:
     if not isinstance(repository, dict):
         repository = {}
 
-    logger.info(
+    print(
         json.dumps(
             {
                 "full_name": repository.get("full_name"),
@@ -55,6 +52,7 @@ async def webhook(request: Request) -> dict[str, bool]:
                 "workflow_path": run.get("path"),
                 "conclusion": conclusion,
             }
-        )
+        ),
+        flush=True,
     )
     return {"accepted": True}

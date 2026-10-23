@@ -37,12 +37,11 @@ def test_empty_body_is_accepted() -> None:
     assert response.json() == {"accepted": True}
 
 
-def test_failure_is_logged(caplog) -> None:
-    with caplog.at_level("INFO", logger="ci_remediator"):
-        response = client.post("/webhook", json=FAILURE)
+def test_failure_is_logged(capsys) -> None:
+    response = client.post("/webhook", json=FAILURE)
     assert response.status_code == 200
     assert response.json() == {"accepted": True}
-    record = json.loads(caplog.records[-1].message)
+    record = json.loads(capsys.readouterr().out.strip())
     assert record["full_name"] == "acme/app"
     assert record["github_run_id"] == 123
     assert record["head_sha"] == "abc123"
@@ -63,22 +62,20 @@ def test_timed_out_and_startup_failure_are_accepted() -> None:
         assert response.json() == {"accepted": True}
 
 
-def test_success_is_not_a_job(caplog) -> None:
+def test_success_is_not_a_job(capsys) -> None:
     body = json.loads(json.dumps(FAILURE))
     body["workflow_run"]["conclusion"] = "success"
-    with caplog.at_level("INFO", logger="ci_remediator"):
-        response = client.post("/webhook", json=body)
+    response = client.post("/webhook", json=body)
     assert response.status_code == 200
     assert response.json() == {"accepted": True}
-    assert caplog.records == []
+    assert capsys.readouterr().out == ""
 
 
-def test_push_event_is_accepted_without_work(caplog) -> None:
-    with caplog.at_level("INFO", logger="ci_remediator"):
-        response = client.post("/webhook", json={"action": "push"})
+def test_push_event_is_accepted_without_work(capsys) -> None:
+    response = client.post("/webhook", json={"action": "push"})
     assert response.status_code == 200
     assert response.json() == {"accepted": True}
-    assert caplog.records == []
+    assert capsys.readouterr().out == ""
 
 
 def test_webhook_does_not_open_a_socket(monkeypatch) -> None:
