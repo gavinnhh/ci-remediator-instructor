@@ -1,5 +1,7 @@
 import json
 import socket
+import uuid
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -42,15 +44,17 @@ def test_failure_is_logged(capsys) -> None:
     assert response.status_code == 200
     assert response.json() == {"accepted": True}
     record = json.loads(capsys.readouterr().out.strip())
+    uuid.UUID(record["run_id"])
     assert record["full_name"] == "acme/app"
+    assert record["clone_url"] == "https://github.com/acme/app.git"
     assert record["github_run_id"] == 123
     assert record["head_sha"] == "abc123"
     assert record["head_branch"] == "main"
     assert record["html_url"].endswith("/123")
     assert record["workflow_path"] == ".github/workflows/ci.yml"
     assert record["conclusion"] == "failure"
-    assert "clone_url" not in record
-    assert "logs_url" not in record
+    assert record["logs_url"].endswith("/logs")
+    assert "status" not in record
 
 
 def test_timed_out_and_startup_failure_are_accepted() -> None:
@@ -76,6 +80,19 @@ def test_push_event_is_accepted_without_work(capsys) -> None:
     assert response.status_code == 200
     assert response.json() == {"accepted": True}
     assert capsys.readouterr().out == ""
+
+
+def test_saved_failure_parses_clone_inputs_and_logs_url(capsys) -> None:
+    example = Path(__file__).resolve().parents[1] / "examples" / "workflow_run.completed.failure.json"
+    payload = json.loads(example.read_text())
+    response = client.post("/webhook", json=payload)
+    assert response.status_code == 200
+    record = json.loads(capsys.readouterr().out.strip())
+    uuid.UUID(record["run_id"])
+    assert record["full_name"] == "gavinnhh/agent-demo-inventory"
+    assert record["clone_url"] == payload["repository"]["clone_url"]
+    assert record["head_sha"] == "01d6c7367f01dd68bf83418f6ace0b87d83e2438"
+    assert record["logs_url"] == payload["workflow_run"]["logs_url"]
 
 
 def test_webhook_does_not_open_a_socket(monkeypatch) -> None:

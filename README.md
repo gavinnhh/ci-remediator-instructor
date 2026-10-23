@@ -30,4 +30,4 @@ On `agent-demo-inventory`, add a webhook:
 - Event: `workflow_run`
 - URL: `https://<railway-domain>/webhook`
 
-A push to this repo redeploys the API. `POST /webhook` returns 200 for every delivery. It logs a run only when `action` is `completed` and `conclusion` is `failure`, `timed_out`, or `startup_failure`.
+A push to this repo redeploys the API. `POST /webhook` returns 200 for every delivery. An accepted failure is parsed, passed through a database placeholder, then printed as the SQS message. That message includes `clone_url` and `logs_url`. Real Postgres and SQS are not connected yet.
