@@ -1,11 +1,24 @@
 import json
-from uuid import uuid4
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from app.db import database_url, init_db
+from app.runs import persist_run
 
 ACCEPTED_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
 
-app = FastAPI(title="ci-remediator")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # /health must answer before DATABASE_URL is set. Tables are created once it is.
+    if database_url():
+        init_db()
+    yield
+
+
+app = FastAPI(title="ci-remediator", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -14,6 +27,7 @@ def health() -> dict[str, str]:
 
 
 def extract_run(payload: dict) -> dict | None:
+    # None means this delivery is not a job: ping, requested, in_progress, success.
     if payload.get("action") != "completed":
         return None
 
@@ -29,6 +43,8 @@ def extract_run(payload: dict) -> dict | None:
     if not isinstance(repository, dict):
         repository = {}
 
+    # full_name identifies the repo. clone_url is what the worker git-clones.
+    # html_url is the Actions page, not the git remote.
     return {
         "full_name": repository.get("full_name"),
         "clone_url": repository.get("clone_url"),
@@ -42,18 +58,8 @@ def extract_run(payload: dict) -> dict | None:
     }
 
 
-def persist_run(run: dict) -> dict:
-    """Placeholder until Postgres exists. Returns the row we would insert."""
-    return {
-        "run_id": str(uuid4()),
-        "status": "queued",
-        "log_s3_key": None,
-        **run,
-    }
-
-
 def enqueue_run(row: dict) -> None:
-    """Placeholder until SQS exists. Prints the message the worker would receive."""
+    """Print the SQS body until a queue exists. status stays on the row, not here."""
     message = {
         "run_id": row["run_id"],
         "full_name": row["full_name"],
@@ -66,11 +72,13 @@ def enqueue_run(row: dict) -> None:
         "conclusion": row["conclusion"],
         "logs_url": row["logs_url"],
     }
+    # flush so the line shows up in Railway Deploy Logs before the process buffers it.
     print(json.dumps(message), flush=True)
 
 
 @app.post("/webhook")
 async def webhook(request: Request) -> dict[str, bool]:
+    # A declared body model 422s an empty ping, and GitHub then retries it.
     raw = await request.body()
     if not raw or not raw.strip():
         return {"accepted": True}
@@ -87,6 +95,13 @@ async def webhook(request: Request) -> dict[str, bool]:
     if run is None:
         return {"accepted": True}
 
-    row = persist_run(run)
-    enqueue_run(row)
+    try:
+        row = persist_run(run)
+    except Exception:
+        # 500 makes GitHub retry. A 200 here would drop the failure.
+        return JSONResponse({"accepted": False}, status_code=500)
+
+    # created is false when this GitHub run id was already stored. Do not enqueue twice.
+    if row.pop("created"):
+        enqueue_run(row)
     return {"accepted": True}

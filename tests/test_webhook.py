@@ -58,8 +58,9 @@ def test_failure_is_logged(capsys) -> None:
 
 
 def test_timed_out_and_startup_failure_are_accepted() -> None:
-    for conclusion in ("timed_out", "startup_failure"):
+    for github_run_id, conclusion in ((201, "timed_out"), (202, "startup_failure")):
         body = json.loads(json.dumps(FAILURE))
+        body["workflow_run"]["id"] = github_run_id
         body["workflow_run"]["conclusion"] = conclusion
         response = client.post("/webhook", json=body)
         assert response.status_code == 200
@@ -93,6 +94,27 @@ def test_saved_failure_parses_clone_inputs_and_logs_url(capsys) -> None:
     assert record["clone_url"] == payload["repository"]["clone_url"]
     assert record["head_sha"] == "01d6c7367f01dd68bf83418f6ace0b87d83e2438"
     assert record["logs_url"] == payload["workflow_run"]["logs_url"]
+
+
+def test_repeat_delivery_does_not_enqueue_again(capsys) -> None:
+    body = json.loads(json.dumps(FAILURE))
+    body["workflow_run"]["id"] = 999
+    first = client.post("/webhook", json=body)
+    second = client.post("/webhook", json=body)
+    assert first.status_code == 200
+    assert second.status_code == 200
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(lines) == 1
+
+
+def test_database_failure_does_not_enqueue(monkeypatch, capsys) -> None:
+    def explode(run: dict) -> dict:
+        raise RuntimeError("rds down")
+
+    monkeypatch.setattr("app.main.persist_run", explode)
+    response = client.post("/webhook", json=FAILURE)
+    assert response.status_code == 500
+    assert capsys.readouterr().out == ""
 
 
 def test_webhook_does_not_open_a_socket(monkeypatch) -> None:
