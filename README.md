@@ -90,6 +90,18 @@ Tear the container down when finished. Delete `ci-remediator.db` if you used the
 docker rm -f ci-remediator-sqs
 ```
 
+## Worker
+
+The API image does not start the worker. From the repo root:
+
+```bash
+python -m worker.sqs_worker
+```
+
+The worker downloads `logs_url`, stores the zip in `AWS_S3_BUCKET`, then runs the LangGraph in `app/agent/`. Prepare clones `clone_url` at `head_sha` and unzips that zip. Remediate is one `claude -p`. Validate runs an allowlisted command from the workflow YAML. Three failed validates set `needs_manual`. A pass opens one draft pull request.
+
+`pytest` mocks Claude, git, GitHub, and S3. It does not call them.
+
 ## Docker
 
 ```bash

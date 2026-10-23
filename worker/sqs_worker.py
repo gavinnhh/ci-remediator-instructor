@@ -1,0 +1,60 @@
+"""Long-poll SQS. Archive logs, then invoke the graph. Never serve HTTP.
+
+Run from the repo root: python -m worker.sqs_worker
+"""
+
+import json
+import shutil
+
+from app.agent.graph import graph, initial_state
+from app.agent.nodes import run_dir
+from app.db import init_db
+from app.runs import get_run
+from app.sqs import client, queue_url
+from worker.logs import archive_logs
+
+# Longer than the worst run: three Claude calls and three gates at their timeouts.
+# If the message reappears mid-run, a second worker starts the same repair.
+VISIBILITY_TIMEOUT = 3 * (900 + 600) + 600
+
+
+def process_message(body: dict) -> None:
+    row = get_run(body["run_id"])
+    if row["status"] in {"succeeded", "needs_manual"}:
+        return
+    # A redelivery after a crash must not GET logs_url again. That redirect has expired.
+    key = row["log_s3_key"] or archive_logs(body)
+    try:
+        graph.invoke(initial_state(body, key))
+    finally:
+        shutil.rmtree(run_dir(body["run_id"]), ignore_errors=True)
+
+
+def poll_once() -> None:
+    url = queue_url()
+    if not url:
+        raise RuntimeError("SQS_QUEUE_URL is not set")
+    response = client().receive_message(
+        QueueUrl=url,
+        MaxNumberOfMessages=1,
+        WaitTimeSeconds=20,
+        VisibilityTimeout=VISIBILITY_TIMEOUT,
+    )
+    for message in response.get("Messages") or []:
+        try:
+            process_message(json.loads(message["Body"]))
+        except Exception as exc:
+            # Leave the message. Visibility timeout makes it runnable again.
+            print(f"WARNING: worker left the message on the queue: {exc}", flush=True)
+            continue
+        client().delete_message(QueueUrl=url, ReceiptHandle=message["ReceiptHandle"])
+
+
+def main() -> None:
+    init_db()
+    while True:
+        poll_once()
+
+
+if __name__ == "__main__":
+    main()

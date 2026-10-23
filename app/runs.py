@@ -81,6 +81,19 @@ def persist_run(run: dict) -> dict:
         return _public_row(row, created=True)
 
 
+def get_run(run_id: str) -> dict:
+    with session_scope() as session:
+        row = session.get(Run, run_id)
+        if row is None:
+            raise LookupError(run_id)
+        return {
+            "run_id": row.id,
+            "status": row.status,
+            "log_s3_key": row.log_s3_key,
+            "pr_url": row.pr_url,
+        }
+
+
 def mark_enqueued(run_id: str, message_id: str) -> None:
     """Remember a successful SendMessage so a GitHub redelivery does not send another."""
     with session_scope() as session:
