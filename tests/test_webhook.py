@@ -107,14 +107,55 @@ def test_repeat_delivery_does_not_enqueue_again(capsys) -> None:
     assert len(lines) == 1
 
 
-def test_database_failure_does_not_enqueue(monkeypatch, capsys) -> None:
+def test_missing_queue_url_warns_and_returns_200(monkeypatch, capsys) -> None:
+    monkeypatch.delenv("SQS_QUEUE_URL", raising=False)
+    body = json.loads(json.dumps(FAILURE))
+    body["workflow_run"]["id"] = 303
+    response = client.post("/webhook", json=body)
+    assert response.status_code == 200
+    assert response.json() == {"accepted": True}
+    out = capsys.readouterr().out
+    assert "WARNING: SQS_QUEUE_URL is not set; message was not sent" in out
+    record = json.loads(out.strip().splitlines()[-1])
+    assert record["github_run_id"] == 303
+    assert "status" not in record
+
+
+def test_database_failure_warns_and_does_not_enqueue(monkeypatch, capsys) -> None:
     def explode(run: dict) -> dict:
         raise RuntimeError("rds down")
 
     monkeypatch.setattr("app.main.persist_run", explode)
     response = client.post("/webhook", json=FAILURE)
-    assert response.status_code == 500
-    assert capsys.readouterr().out == ""
+    assert response.status_code == 200
+    assert response.json() == {"accepted": True}
+    out = capsys.readouterr().out
+    assert "WARNING: persist failed; event accepted and not stored: rds down" in out
+    assert not any(line.startswith("{") for line in out.splitlines())
+
+
+def test_enqueue_failure_warns_and_a_later_delivery_sends(monkeypatch, capsys) -> None:
+    from app.main import enqueue_run as real
+
+    calls = {"n": 0}
+
+    def flaky(row: dict) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("sqs down")
+        return real(row)
+
+    monkeypatch.setattr("app.main.enqueue_run", flaky)
+    body = json.loads(json.dumps(FAILURE))
+    body["workflow_run"]["id"] = 404
+    first = client.post("/webhook", json=body)
+    second = client.post("/webhook", json=body)
+    assert first.status_code == 200
+    assert second.status_code == 200
+    out = capsys.readouterr().out
+    assert "WARNING: SendMessage failed; event accepted and not queued: sqs down" in out
+    json_lines = [line for line in out.splitlines() if line.startswith("{")]
+    assert len(json_lines) == 1
 
 
 def test_webhook_does_not_open_a_socket(monkeypatch) -> None:

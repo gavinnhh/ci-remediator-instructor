@@ -2,10 +2,10 @@ import json
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
 
 from app.db import database_url, init_db
-from app.runs import persist_run
+from app.runs import mark_enqueued, persist_run
+from app.sqs import queue_url, send_message
 
 ACCEPTED_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
 
@@ -58,9 +58,9 @@ def extract_run(payload: dict) -> dict | None:
     }
 
 
-def enqueue_run(row: dict) -> None:
-    """Print the SQS body until a queue exists. status stays on the row, not here."""
-    message = {
+def queue_body(row: dict) -> dict:
+    """What the worker needs. status and sqs_message_id stay on the row."""
+    return {
         "run_id": row["run_id"],
         "full_name": row["full_name"],
         "clone_url": row["clone_url"],
@@ -72,8 +72,24 @@ def enqueue_run(row: dict) -> None:
         "conclusion": row["conclusion"],
         "logs_url": row["logs_url"],
     }
-    # flush so the line shows up in Railway Deploy Logs before the process buffers it.
-    print(json.dumps(message), flush=True)
+
+
+def enqueue_run(row: dict) -> str | None:
+    """SendMessage when a queue URL is set. Print the body either way.
+
+    An empty SQS_QUEUE_URL is the deploy before the queue exists. Returning
+    None keeps the webhook at 200. A URL that is set and then fails still
+    raises. The webhook prints a warning and returns 200. GitHub already
+    delivered the event.
+    """
+    body = json.dumps(queue_body(row))
+    if not queue_url():
+        print("WARNING: SQS_QUEUE_URL is not set; message was not sent", flush=True)
+        print(body, flush=True)
+        return None
+    message_id = send_message(body)
+    print(body, flush=True)
+    return message_id
 
 
 @app.post("/webhook")
@@ -97,11 +113,20 @@ async def webhook(request: Request) -> dict[str, bool]:
 
     try:
         row = persist_run(run)
-    except Exception:
-        # 500 makes GitHub retry. A 200 here would drop the failure.
-        return JSONResponse({"accepted": False}, status_code=500)
+    except Exception as exc:
+        # GitHub already delivered this event. A 500 would make it retry our outage.
+        print(f"WARNING: persist failed; event accepted and not stored: {exc}", flush=True)
+        return {"accepted": True}
 
-    # created is false when this GitHub run id was already stored. Do not enqueue twice.
-    if row.pop("created"):
-        enqueue_run(row)
+    # Already sent. A GitHub redelivery must not start a second repair.
+    if row.get("sqs_message_id"):
+        return {"accepted": True}
+
+    try:
+        message_id = enqueue_run(row)
+        if message_id:
+            mark_enqueued(row["run_id"], message_id)
+    except Exception as exc:
+        # The row is stored. sqs_message_id stays empty, so a later delivery can send.
+        print(f"WARNING: SendMessage failed; event accepted and not queued: {exc}", flush=True)
     return {"accepted": True}

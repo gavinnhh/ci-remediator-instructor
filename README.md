@@ -19,9 +19,9 @@ curl http://127.0.0.1:8000/health
 postgresql://USER:PASSWORD@your-instance.region.rds.amazonaws.com:5432/ci_remediator
 ```
 
-Tables are created on startup. There is no migration tool. A repeated `(full_name, github_run_id)` returns the existing row and does not print another queue message. If the database write fails, the handler returns 500 and does not print the message.
+Tables are created on startup. There is no migration tool. A repeated `(full_name, github_run_id)` returns the existing row. If `sqs_message_id` is already set, the handler does not send again. A received event returns 200. If the database write fails, the handler prints a warning and does not send. If `SQS_QUEUE_URL` is unset, it prints a warning and the message body. If the URL is set and `SendMessage` fails, it prints a warning and leaves `sqs_message_id` empty.
 
-`pytest` does not use this URL. `tests/conftest.py` forces `sqlite:///:memory:`.
+`pytest` does not use your URLs. `tests/conftest.py` forces `sqlite:///:memory:` and a moto queue.
 
 ## Local Postgres
 
@@ -43,7 +43,9 @@ export DATABASE_URL=postgresql://ci:ci@127.0.0.1:5432/ci_remediator
 python scripts/local_postgres_check.py
 ```
 
-The script posts `examples/workflow_run.completed.failure.json` twice. The first response is 200 and prints one SQS line. The second is 200 and does not insert a second row. Expect one `runs` row for `gavinnhh/agent-demo-inventory`, run `40025688343`, conclusion `failure`, status `queued`, `logs_url` set, and `log_s3_key` null. `attempts` exists and stays empty.
+Set the SQS variables from "Local SQS" before this script when you want the row's `sqs_message_id` filled. Without `SQS_QUEUE_URL` the post still returns 200 and prints a warning.
+
+The script posts `examples/workflow_run.completed.failure.json` twice. The first response is 200 and prints one SQS line after `SendMessage`. The second is 200 and does not insert a second row. Expect one `runs` row for `gavinnhh/agent-demo-inventory`, run `40025688343`, conclusion `failure`, status `queued`, `logs_url` set, `log_s3_key` null, and `sqs_message_id` filled. `attempts` exists and stays empty.
 
 Read it yourself:
 
@@ -56,6 +58,36 @@ Tear the container down when finished. That deletes the rows.
 
 ```bash
 docker rm -f ci-remediator-pg
+```
+
+## Local SQS
+
+Use this when AWS SQS is not available. It is the same `SendMessage` path. `SQS_QUEUE_URL` is the queue, and `SQS_ENDPOINT_URL` points boto3 at the local process instead of AWS.
+
+From the repo root, with the venv activated:
+
+```bash
+docker run -d --name ci-remediator-sqs -p 9324:9324 softwaremill/elasticmq-native
+
+export AWS_REGION=us-east-1
+export AWS_ACCESS_KEY_ID=test
+export AWS_SECRET_ACCESS_KEY=test
+export AWS_DEFAULT_REGION=us-east-1
+export SQS_ENDPOINT_URL=http://127.0.0.1:9324
+export SQS_QUEUE_URL=http://127.0.0.1:9324/000000000000/ci-remediator
+export DATABASE_URL=sqlite:///./ci-remediator.db
+
+python scripts/local_sqs_check.py
+```
+
+The script creates the queue, posts the saved failure twice, then receives. Expect `first 200`, `second 200`, and `message_count 1`. The body has `full_name`, `clone_url`, and `logs_url`. It does not have `status`.
+
+A Postgres `DATABASE_URL` works here too. The sqlite file is enough to prove the send.
+
+Tear the container down when finished. Delete `ci-remediator.db` if you used the sqlite URL.
+
+```bash
+docker rm -f ci-remediator-sqs
 ```
 
 ## Docker
@@ -76,4 +108,4 @@ On `agent-demo-inventory`, add a webhook:
 - Event: `workflow_run`
 - URL: `https://<railway-domain>/webhook`
 
-A push to this repo redeploys the API. `POST /webhook` returns 200 for a delivery it can accept. An accepted failure is parsed, written to Postgres, then printed as the SQS message. That message includes `full_name`, `clone_url`, and `logs_url`. SQS is not connected yet. Set `DATABASE_URL` on the service to the RDS endpoint.
+A push to this repo redeploys the API. `POST /webhook` returns 200 for a delivery it can accept. An accepted failure is parsed, written to Postgres, then sent with `SendMessage` when `SQS_QUEUE_URL` is set. The same JSON is printed so it shows in Deploy Logs. The message includes `full_name`, `clone_url`, and `logs_url`. Set `DATABASE_URL` to the RDS endpoint. Leave `SQS_QUEUE_URL` unset until the queue exists. A placeholder URL makes boto3 call AWS; a failed call prints a warning and the handler still returns 200. Leave `SQS_ENDPOINT_URL` unset on Railway.

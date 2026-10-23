@@ -5,3 +5,5 @@ sqlalchemy==2.0.41
 psycopg[binary]==3.2.9
 pytest==8.3.4
 httpx==0.28.1
+boto3==1.40.61
+moto[sqs]==5.1.15

@@ -28,6 +28,7 @@ class Run(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
     log_s3_key: Mapped[str | None] = mapped_column(Text)  # null until the worker uploads the zip
     pr_url: Mapped[str | None] = mapped_column(Text)
+    sqs_message_id: Mapped[str | None] = mapped_column(String(128))  # set after SendMessage succeeds
 
 
 class Attempt(Base):
