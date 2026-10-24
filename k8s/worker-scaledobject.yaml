@@ -1,0 +1,35 @@
+# Scale on SQS depth. Requires KEDA in the cluster. KEDA creates and owns the HPA
+# (keda-hpa-ci-remediator-worker). Do not add a second HPA for this Deployment.
+# A plain HPA cannot read SQS. CPU is the wrong signal: a Pod waiting on Claude is idle.
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: ci-remediator-sqs
+  namespace: ci-remediator
+spec:
+  podIdentity:
+    provider: aws
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: ci-remediator-worker
+  namespace: ci-remediator
+spec:
+  scaleTargetRef:
+    name: ci-remediator-worker
+  minReplicaCount: 1
+  maxReplicaCount: 10
+  pollingInterval: 30
+  cooldownPeriod: 300
+  triggers:
+    - type: aws-sqs-queue
+      authenticationRef:
+        name: ci-remediator-sqs
+      metadata:
+        # The deploy workflow replaces these from repository variables.
+        queueURL: SQS_QUEUE_URL_PLACEHOLDER
+        awsRegion: AWS_REGION_PLACEHOLDER
+        # One message per Pod. In-flight messages count toward the target, so the count
+        # does not drop while repairs run. Scale-down can still remove a busy Pod.
+        queueLength: "1"

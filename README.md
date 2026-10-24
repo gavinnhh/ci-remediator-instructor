@@ -102,6 +102,71 @@ The worker downloads `logs_url`, stores the zip in `AWS_S3_BUCKET`, then runs th
 
 `pytest` mocks Claude, git, GitHub, and S3. It does not call them.
 
+A missing database or queue is a warning in the worker log. The worker sleeps 20 seconds and tries again. It does not exit.
+
+## Kubernetes
+
+The worker runs as a Deployment from `k8s/`. It is the same image as Railway, with the command overridden to `python -m worker.sqs_worker`. There is no Service and no port.
+
+| File | Applied by |
+| --- | --- |
+| `k8s/namespace.yaml` | you and the deploy workflow |
+| `k8s/worker-serviceaccount.yaml` | you and the deploy workflow |
+| `k8s/worker-deployment.yaml` | you and the deploy workflow |
+| `k8s/worker-scaledobject.yaml` | the deploy workflow, only when KEDA is installed |
+| `k8s/worker-secret.example.yaml` | nobody. It shows the keys. |
+
+### Local Kind
+
+From the repo root:
+
+```bash
+kind create cluster --name ci-remediator
+docker build -t ci-remediator:local .
+kind load docker-image ci-remediator:local --name ci-remediator
+
+kubectl apply -f k8s/namespace.yaml -f k8s/worker-serviceaccount.yaml
+kubectl -n ci-remediator create secret generic ci-remediator-worker \
+  --from-literal=DATABASE_URL=sqlite:////tmp/ci-remediator.db \
+  --from-literal=SQS_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/ACCOUNT_ID/ci-remediator \
+  --from-literal=AWS_REGION=us-east-1 \
+  --from-literal=AWS_S3_BUCKET=ci-remediator-logs \
+  --from-literal=GITHUB_TOKEN=github_pat_placeholder \
+  --from-literal=ANTHROPIC_API_KEY=sk-ant-placeholder
+kubectl apply -f k8s/worker-deployment.yaml
+
+kubectl -n ci-remediator rollout status deployment/ci-remediator-worker
+kubectl -n ci-remediator get pods
+kubectl -n ci-remediator logs deployment/ci-remediator-worker
+```
+
+With these placeholders the Pod is `Running` with 0 restarts. The log shows `worker ready`, then `WARNING: worker cannot poll yet: Unable to locate credentials`, every 20 seconds.
+
+Tear it down. This also removes the `kind-ci-remediator` kubectl context. Switch back with `kubectl config use-context <name>`.
+
+```bash
+kind delete cluster --name ci-remediator
+```
+
+### EKS
+
+`.github/workflows/deploy-worker.yml` runs on a push to `main`. Tests run first. A red test run does not deploy.
+
+The deploy job is skipped until the repository variable `EKS_CLUSTER_NAME` is set. Set these repository variables (Settings, Secrets and variables, Actions, Variables):
+
+- `AWS_ROLE_ARN`: the IAM role GitHub assumes through OIDC. It needs ECR push and `eks:DescribeCluster`, and an EKS access entry for kubectl.
+- `AWS_REGION`
+- `EKS_CLUSTER_NAME`
+- `ECR_REPOSITORY`
+- `WORKER_ROLE_ARN`: the IAM role on the worker ServiceAccount, for SQS and S3.
+- `SQS_QUEUE_URL`: for the KEDA trigger.
+
+No kubeconfig and no AWS keys are stored in GitHub. The job assumes `AWS_ROLE_ARN`, then `aws eks update-kubeconfig` writes a short-lived kubeconfig on the runner.
+
+Autoscaling needs KEDA installed in the cluster, and an IAM role on the KEDA operator's ServiceAccount with `sqs:GetQueueAttributes` on the queue. Without KEDA the workflow prints a warning and the worker stays at 1 Pod. Do not add a separate HPA. KEDA creates `keda-hpa-ci-remediator-worker`, and the Deployment has no `replicas` field so a deploy does not reset the count.
+
+Create the Secret once on the cluster, with real values, before the first deploy. The workflow stops if it is missing. On EKS, leave out `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The ServiceAccount role supplies AWS credentials.
+
 ## Docker
 
 ```bash

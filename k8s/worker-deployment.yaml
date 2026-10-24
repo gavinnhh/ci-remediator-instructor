@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ci-remediator-worker
+  namespace: ci-remediator
+  labels:
+    app: ci-remediator-worker
+spec:
+  # No replicas field. The KEDA HPA owns the count. A value here would reset it on every deploy.
+  # Without KEDA, Kubernetes defaults to 1.
+  selector:
+    matchLabels:
+      app: ci-remediator-worker
+  template:
+    metadata:
+      labels:
+        app: ci-remediator-worker
+    spec:
+      serviceAccountName: ci-remediator-worker
+      # A Pod killed mid-repair is fine. Its SQS message reappears after the visibility timeout.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: worker
+          # Kind loads this tag. The deploy workflow swaps in the ECR image.
+          image: ci-remediator:local
+          imagePullPolicy: IfNotPresent
+          # Same image as Railway. This overrides the uvicorn CMD. No ports, no Service.
+          command: ["python", "-m", "worker.sqs_worker"]
+          envFrom:
+            - secretRef:
+                name: ci-remediator-worker
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: sandbox
+              mountPath: /tmp
+      volumes:
+        - name: sandbox
+          emptyDir:
+            sizeLimit: 5Gi

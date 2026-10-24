@@ -1,0 +1,81 @@
+# Deploy the worker to EKS. This file belongs on ci-remediator only, never on agent-demo-inventory.
+# Railway still deploys the API from the same push. This workflow never touches Railway.
+name: deploy-worker
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: pytest -q
+
+  deploy:
+    needs: test
+    # Skipped, not failed, until the cluster exists. Set these as repository variables:
+    # AWS_ROLE_ARN, AWS_REGION, EKS_CLUSTER_NAME, ECR_REPOSITORY, WORKER_ROLE_ARN, SQS_QUEUE_URL
+    if: vars.EKS_CLUSTER_NAME != ''
+    runs-on: ubuntu-latest
+    env:
+      NAMESPACE: ci-remediator
+    steps:
+      - uses: actions/checkout@v4
+
+      # OIDC: GitHub gets short-lived AWS credentials. No AWS keys and no kubeconfig are stored here.
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+        run: |
+          docker build --platform linux/amd64 -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Connect kubectl
+        run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER_NAME }}" --region "${{ vars.AWS_REGION }}"
+
+      - name: Apply
+        env:
+          WORKER_ROLE_ARN: ${{ vars.WORKER_ROLE_ARN }}
+          SQS_QUEUE_URL: ${{ vars.SQS_QUEUE_URL }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          sed "s#WORKER_ROLE_ARN_PLACEHOLDER#${WORKER_ROLE_ARN}#" k8s/worker-serviceaccount.yaml | kubectl apply -f -
+          # The Secret is created by hand. A missing one would start Pods that cannot read their env.
+          kubectl -n "$NAMESPACE" get secret ci-remediator-worker
+          # Swap the image before apply so the cluster never tries to pull ci-remediator:local.
+          sed "s#image: ci-remediator:local#image: ${IMAGE}#; s#imagePullPolicy: IfNotPresent#imagePullPolicy: Always#" \
+            k8s/worker-deployment.yaml | kubectl apply -f -
+          if kubectl get crd scaledobjects.keda.sh >/dev/null 2>&1; then
+            sed "s#SQS_QUEUE_URL_PLACEHOLDER#${SQS_QUEUE_URL}#; s#AWS_REGION_PLACEHOLDER#${AWS_REGION}#" \
+              k8s/worker-scaledobject.yaml | kubectl apply -f -
+          else
+            echo "::warning::KEDA is not installed. The worker runs at a fixed replica count."
+          fi
+
+      - name: Wait for rollout
+        run: kubectl -n "$NAMESPACE" rollout status deployment/ci-remediator-worker --timeout=10m

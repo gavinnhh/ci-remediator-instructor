@@ -5,6 +5,7 @@ Run from the repo root: python -m worker.sqs_worker
 
 import json
 import shutil
+import time
 
 from app.agent.graph import graph, initial_state
 from app.agent.nodes import run_dir
@@ -16,6 +17,8 @@ from worker.logs import archive_logs
 # Longer than the worst run: three Claude calls and three gates at their timeouts.
 # If the message reappears mid-run, a second worker starts the same repair.
 VISIBILITY_TIMEOUT = 3 * (900 + 600) + 600
+
+RETRY_SECONDS = 20
 
 
 def process_message(body: dict) -> None:
@@ -51,9 +54,19 @@ def poll_once() -> None:
 
 
 def main() -> None:
-    init_db()
+    # A missing database or queue is a warning, not a crash. Kubernetes would
+    # restart a crashing Pod into CrashLoopBackOff, and the cause would scroll away.
+    ready = False
     while True:
-        poll_once()
+        try:
+            if not ready:
+                init_db()
+                ready = True
+                print("worker ready", flush=True)
+            poll_once()
+        except Exception as exc:
+            print(f"WARNING: worker cannot poll yet: {exc}", flush=True)
+            time.sleep(RETRY_SECONDS)
 
 
 if __name__ == "__main__":
