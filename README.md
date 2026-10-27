@@ -163,9 +163,58 @@ The deploy job is skipped until the repository variable `EKS_CLUSTER_NAME` is se
 
 No kubeconfig and no AWS keys are stored in GitHub. The job assumes `AWS_ROLE_ARN`, then `aws eks update-kubeconfig` writes a short-lived kubeconfig on the runner.
 
-Autoscaling needs KEDA installed in the cluster, and an IAM role on the KEDA operator's ServiceAccount with `sqs:GetQueueAttributes` on the queue. Without KEDA the workflow prints a warning and the worker stays at 1 Pod. Do not add a separate HPA. KEDA creates `keda-hpa-ci-remediator-worker`, and the Deployment has no `replicas` field so a deploy does not reset the count.
+Autoscaling needs KEDA in the cluster. Without it the workflow prints a warning and the worker stays at 1 Pod. See "Autoscaling".
 
 Create the Secret once on the cluster, with real values, before the first deploy. The workflow stops if it is missing. On EKS, leave out `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The ServiceAccount role supplies AWS credentials.
+
+### Autoscaling
+
+Each worker Pod takes one SQS message at a time (`MaxNumberOfMessages=1`), so the right number of Pods is about the number of jobs. The HPA resizes the Deployment. KEDA gives the HPA that number.
+
+**Why not a plain CPU HPA.** A Pod waiting on Claude, a clone, or GitHub is nearly idle, and messages waiting in SQS use no cluster CPU. A CPU HPA stays at 1 Pod while the queue grows. A plain HPA only sees CPU and memory from metrics-server, plus whatever an adapter serves on the external metrics API (`external.metrics.k8s.io`). Something has to read SQS and serve it there.
+
+**Who does what:**
+
+| Piece | Job |
+| --- | --- |
+| KEDA operator | Every `pollingInterval` (30s), calls SQS `GetQueueAttributes` and adds visible and in-flight messages. Creates and updates the HPA. Handles 0 to 1 Pods, which an HPA cannot. |
+| KEDA metrics server | Serves that count on the external metrics API. |
+| HPA `keda-hpa-ci-remediator-worker` | Desired Pods = ceil(count / `queueLength`), between min 1 and max 10. Scales up at once, waits 5 minutes before scaling down. |
+| Deployment | Creates or removes Pods. It has no `replicas` field, so a deploy does not reset the HPA's count. |
+| EKS (Auto Mode, or a node group) | Adds a node when new Pods are Pending, removes it when idle. |
+| Worker | Receives one message, repairs, deletes it. KEDA never receives or deletes. |
+
+Do not add a second HPA for this Deployment. Two HPAs on one Deployment fight over the replica count.
+
+**What KEDA is.** An application in the `keda` namespace: Deployments `keda-operator`, `keda-operator-metrics-apiserver`, and `keda-admission-webhooks`. Installing it adds the `ScaledObject`, `ScaledJob`, and `TriggerAuthentication` resource types, and registers the metrics server for external metrics. Until then `kubectl apply -f k8s/worker-scaledobject.yaml` fails, because the cluster does not know `ScaledObject`. That is why the workflow checks for the CRD first. `terraform/keda.tf` installs it with Helm. Without Helm:
+
+```bash
+kubectl apply --server-side -f https://github.com/kedacore/keda/releases/download/v2.16.1/keda-2.16.1.yaml
+```
+
+**Example: 5 CI failures at once.** 5 messages arrive. The one Pod takes 1, so 4 visible and 1 in flight. KEDA reads 5, the HPA sets 5 replicas, 4 new Pods go Pending, and EKS adds nodes. Each new Pod takes one message. While repairs run the count stays 5, because in-flight messages count. As each Pod deletes its message the count falls. About 5 minutes after it reaches 0, the HPA goes back to 1 Pod.
+
+**Caveat.** The HPA does not know which Pod is busy, so scale-down can stop a Pod mid-repair. Its message is not deleted, so it reappears after the 85-minute visibility timeout and runs again. Nothing is lost, only delayed. KEDA's `ScaledJob` (one Kubernetes Job per message) avoids this.
+
+**AWS access.** The `aws-sqs-queue` scaler is built into KEDA. Credentials are not. KEDA needs only `sqs:GetQueueAttributes` on the queue, supplied through the `TriggerAuthentication`:
+
+| Method | How |
+| --- | --- |
+| `podIdentity: aws` (what `k8s/worker-scaledobject.yaml` uses) | The KEDA operator's ServiceAccount has an IAM role through IRSA. `terraform/iam.tf` creates it as `keda_irsa`. Needs the cluster's OIDC provider. |
+| `secretTargetRef` | A Kubernetes Secret with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Works without IRSA. |
+| `awsRoleArn` | KEDA assumes a named role for this trigger. |
+
+**Check that it works:**
+
+```bash
+kubectl get scaledobject -n ci-remediator   # READY True means KEDA can read the queue
+kubectl get hpa -n ci-remediator            # TARGETS 0/1 (avg) is a real number; <unknown>/1 is not
+kubectl logs -n keda deploy/keda-operator --tail=50 | grep -i -E "sqs|error|denied"
+```
+
+`READY False`, `<unknown>/1`, or `AccessDenied ... sqs:GetQueueAttributes` in the operator log all mean KEDA cannot read the queue. `NoCredentialProviders` means it has no credentials at all.
+
+**Other ways to feed the HPA.** Prometheus with a CloudWatch exporter and Prometheus Adapter also serves SQS depth on the external metrics API, but that is three components and CloudWatch's SQS numbers lag 1 to 5 minutes. AWS's `k8s-cloudwatch-adapter` is deprecated in favor of KEDA.
 
 ## Terraform
 
