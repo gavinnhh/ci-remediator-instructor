@@ -21,7 +21,7 @@ which is gitignored.
 | 8 | Railway variables | Done |
 | 9 | Worker on EKS | Done by hand from the laptop. deploy-worker workflow deferred |
 | 10 | Trigger a failure and watch for the draft PR | Done, [PR #1](https://github.com/gavinnhh/agent-demo-inventory/pull/1) |
-| 11 | Tear everything down | |
+| 11 | Tear down | Not done, on purpose. See "Teardown and coming back" |
 
 Deferred until after the first PR: IRSA instead of stored keys, KEDA, the GitHub deploy role,
 and marking a run `failed` once its retries are used up.
@@ -531,21 +531,163 @@ Roll back with `set image ... :v1`.
 [PR #2](https://github.com/gavinnhh/agent-demo-inventory/pull/2), `isDraft: false`, branch
 `ci-remediate/40445192098`, one attempt.
 
-## Teardown notes
+## Teardown and coming back
 
-Delete these when done. They are what was created by hand so far.
+**Status: everything is still running on purpose.** Nothing below has been run. Do it when you
+decide to. All commands use the `gavin-eks` profile: open a fresh terminal, or
+`unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY` if `.env` was sourced, and check
+`aws sts get-caller-identity` shows `user/gavin-eks`.
 
-- RDS `database-1` (us-west-1). Delete without a final snapshot.
-- SQS `ci-fix-sqs` (us-west-1).
-- S3 `ci-remediator-logs` (us-west-1). Empty it first; a bucket with objects cannot be deleted.
-- ECR `ci-remediator-worker` (us-west-1). Images are deleted with it when forced.
-- GitHub token `ci-fix-demo`. Revoke it in the same settings page.
-- PR #1 (`ci-remediate/40444430201`) and PR #2 (`ci-remediate/40445192098`) on
-  `agent-demo-inventory`. Close, do not merge, if `main` should keep Bug A for the next demo.
-  Delete the branches too.
-- Anthropic key `ci-remediator-worker`. Delete it in the Anthropic console.
-- IAM user `ci-remediator-worker`. Delete its access key, then the user.
-- IAM user `ci-remediator-api`. Delete its access key, then the user. Remove the Railway variables.
-- Access entry for `user/gavin-eks` on `ci-fix`. Goes away with the cluster.
-- Inbound rule `sgr-05c30077e316e298a` on `sg-891327fa`. Remove it even if RDS goes, since the
-  default group is shared by the VPC.
+### What costs money
+
+Rough us-west-1 on-demand prices. Check Billing, Cost Explorer for real numbers.
+
+| Resource | While running | Notes |
+|----------|---------------|-------|
+| EKS control plane `ci-fix` | ~$0.10/hour, ~$2.40/day | Billed as long as the cluster exists. Cannot be paused. |
+| EKS nodes (Auto Mode) | ~$3–4/day | `system` c6g.large and `general-purpose` c5a.large, plus the Auto Mode fee. |
+| RDS `database-1` | ~$0.50/day | db.t4g.micro, plus 20 GB gp2 storage (~$2.60/month, billed even when stopped). |
+| Public IPv4 addresses | ~$0.12/day each | RDS and each node in the default VPC's public subnets. |
+| SQS `ci-fix-sqs` | ~$0 | Pay per request; idle long-polling is within the free tier. |
+| S3 `ci-remediator-logs` | ~$0 | A few KB of zips. |
+| ECR `ci-remediator-worker` | ~$0.10/month per GB | Three ~280 MB tags (v1, v2, v3). |
+| IAM users, access keys, tokens | free | |
+
+All in, roughly **$7–8 a day while everything runs**, nearly all of it EKS. Deleting the cluster
+removes most of the bill. The rest can stay.
+
+### Option A: delete EKS, keep the rest (recommended between demos)
+
+Brings the bill to about RDS plus cents. Coming back takes about 20 minutes.
+
+```bash
+# 1. Remove the worker first so Auto Mode drains and terminates its node.
+kubectl --context ci-fix delete namespace ci-remediator
+
+# 2. Delete the cluster. Auto Mode nodes go with it. Takes ~10 minutes.
+aws eks delete-cluster --region us-west-1 --name ci-fix
+aws eks describe-cluster --region us-west-1 --name ci-fix --query cluster.status   # until ResourceNotFound
+```
+
+Kept as they are: RDS (data), SQS, S3, ECR images, both IAM users and keys, the GitHub token, the
+Anthropic key, Railway, the webhook, `.env`.
+
+While the worker is gone, Railway keeps accepting webhooks and queueing jobs. SQS holds them for 4
+days, then drops them. Before bringing the worker back, purge the queue if those old runs should
+not turn into PRs:
+
+```bash
+aws sqs purge-queue --region us-west-1 --queue-url https://sqs.us-west-1.amazonaws.com/304247189135/ci-fix-sqs
+```
+
+**Coming back from A:**
+
+1. EKS console, us-west-1, Create cluster, Quick configuration (with EKS Auto Mode). Name
+   `ci-fix`, cluster role `AmazonEKSClusterRole`, node role `AmazonEKSNodeRole` (both still exist,
+   pick them from the list), default VPC `vpc-5aa2553c`.
+2. If created while signed in as root, give `gavin-eks` access again (see Step 6):
+
+   ```bash
+   aws eks create-access-entry --region us-west-1 --cluster-name ci-fix \
+     --principal-arn arn:aws:iam::304247189135:user/gavin-eks
+   aws eks associate-access-policy --region us-west-1 --cluster-name ci-fix \
+     --principal-arn arn:aws:iam::304247189135:user/gavin-eks \
+     --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy \
+     --access-scope type=cluster
+   ```
+
+3. Reconnect kubectl. The new cluster has a new endpoint, so this rewrites the `ci-fix` context.
+
+   ```bash
+   aws eks update-kubeconfig --region us-west-1 --name ci-fix --alias ci-fix
+   ```
+
+4. Deploy the worker, same as Simple step 3, with the newest image tag in ECR:
+
+   ```bash
+   kubectl --context ci-fix apply -f k8s/namespace.yaml
+   kubectl --context ci-fix -n ci-remediator create secret generic ci-remediator-worker \
+     --from-env-file=.env --dry-run=client -o yaml | kubectl --context ci-fix apply -f -
+   kubectl --context ci-fix -n ci-remediator create serviceaccount ci-remediator-worker \
+     --dry-run=client -o yaml | kubectl --context ci-fix apply -f -
+   sed "s#image: ci-remediator:local#image: 304247189135.dkr.ecr.us-west-1.amazonaws.com/ci-remediator-worker:v3#; s#imagePullPolicy: IfNotPresent#imagePullPolicy: Always#" \
+     k8s/worker-deployment.yaml | kubectl --context ci-fix apply -f -
+   kubectl --context ci-fix -n ci-remediator logs deploy/ci-remediator-worker -f   # worker ready
+   ```
+
+5. Trigger a run (Actions, ci, Run workflow on `agent-demo-inventory`) and wait for the PR.
+
+### Option B: also stop RDS for a few days
+
+Stops the instance charge. Storage is still billed. **AWS starts a stopped RDS instance again
+automatically after 7 days**, so this is only for short breaks.
+
+```bash
+aws rds stop-db-instance --region us-west-1 --db-instance-identifier database-1
+# Coming back:
+aws rds start-db-instance --region us-west-1 --db-instance-identifier database-1
+aws rds wait db-instance-available --region us-west-1 --db-instance-identifier database-1
+```
+
+While stopped, the Railway webhook still returns 200 to GitHub but prints a warning and queues
+nothing, since it saves the run before sending to SQS.
+
+### Option C: snapshot RDS and delete it, for longer breaks
+
+A snapshot keeps the data for cents a month. Restoring with the same identifier, `database-1`, in
+the same account and region gives the same endpoint hostname, and the snapshot keeps the same
+password. So `DATABASE_URL` in `.env`, the Secret, and Railway does not change.
+
+```bash
+aws rds delete-db-instance --region us-west-1 --db-instance-identifier database-1 \
+  --final-db-snapshot-identifier database-1-final
+aws rds describe-db-snapshots --region us-west-1 --db-snapshot-identifier database-1-final \
+  --query 'DBSnapshots[0].Status'   # available
+```
+
+**Coming back from C:**
+
+```bash
+aws rds restore-db-instance-from-db-snapshot --region us-west-1 \
+  --db-instance-identifier database-1 \
+  --db-snapshot-identifier database-1-final \
+  --db-instance-class db.t4g.micro \
+  --db-subnet-group-name default-vpc-5aa2553c \
+  --vpc-security-group-ids sg-891327fa \
+  --publicly-accessible
+aws rds wait db-instance-available --region us-west-1 --db-instance-identifier database-1
+nc -z -G 5 database-1.cn84ugco0lte.us-west-1.rds.amazonaws.com 5432
+```
+
+Leave the inbound rule `sgr-05c30077e316e298a` on `sg-891327fa` in place, or Railway cannot
+reach the restored instance. Delete the snapshot once it is no longer needed:
+`aws rds delete-db-snapshot --region us-west-1 --db-snapshot-identifier database-1-final`.
+
+### Option D: remove everything for good
+
+Only when the project is over. In this order, so nothing is left half-connected:
+
+1. Option A (namespace, then cluster `ci-fix`). The `gavin-eks` access entry goes with it.
+2. RDS `database-1`: delete, without a final snapshot if the data is not needed.
+3. Inbound rule `sgr-05c30077e316e298a` on `sg-891327fa`. Remove it even after RDS is gone; the
+   default security group is shared by everything in the VPC.
+
+   ```bash
+   aws ec2 revoke-security-group-ingress --region us-west-1 --group-id sg-891327fa \
+     --security-group-rule-ids sgr-05c30077e316e298a
+   ```
+
+4. SQS `ci-fix-sqs`: delete the queue.
+5. S3 `ci-remediator-logs`: empty it, then delete it. A bucket with objects cannot be deleted.
+6. ECR `ci-remediator-worker`: delete with its images (`--force`).
+7. IAM users `ci-remediator-worker` and `ci-remediator-api`: delete each access key, the inline
+   policy, then the user.
+8. IAM roles `AmazonEKSClusterRole` and `AmazonEKSNodeRole`, if nothing else uses them.
+9. Railway: remove `DATABASE_URL`, `SQS_QUEUE_URL`, `AWS_REGION`, and the two AWS keys.
+10. GitHub: revoke the token `ci-fix-demo`. Delete the webhook on `agent-demo-inventory` if the
+    Railway API is going away too.
+11. Anthropic: delete the API key.
+12. Locally: `kubectl config delete-context ci-fix`, and delete `.env` and `.env.railway`.
+
+Already done: PRs #1 to #3 closed, branches deleted. PR #4 (`ci-remediate/40445824627`) is still
+open; close it without merging if `main` should keep Bug A for the next demo.
