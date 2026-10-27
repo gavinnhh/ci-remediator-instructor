@@ -510,6 +510,27 @@ gh workflow run ci.yml -R gavinnhh/agent-demo-inventory --ref main
 - The image is still `v1`, so the log line for the first failure is the old short
   "git push failed". The redacted-stderr fix ships with the next image.
 
+### Simple step 7: image v2, PRs ready for review
+
+`v1` opened PR #1 as a draft. The code now opens a normal PR (no `draft` field) and keeps git's
+stderr with the token redacted. Committed as `0411b49`. Updating the worker by hand, since the
+deploy-worker workflow is still off:
+
+```bash
+docker buildx build --platform linux/amd64 -t 304247189135.dkr.ecr.us-west-1.amazonaws.com/ci-remediator-worker:v2 --push .
+kubectl --context ci-fix -n ci-remediator set image deployment/ci-remediator-worker \
+  worker=304247189135.dkr.ecr.us-west-1.amazonaws.com/ci-remediator-worker:v2
+kubectl --context ci-fix -n ci-remediator rollout status deployment/ci-remediator-worker
+```
+
+No Pod is deleted by hand. `set image` changes the Deployment, which starts a `v2` Pod and then
+stops the `v1` one. Deleting the Pod alone would bring back `v1`, since the tag did not change.
+Roll back with `set image ... :v1`.
+
+**Third run, `40445192098`:** about 50 seconds from trigger to
+[PR #2](https://github.com/gavinnhh/agent-demo-inventory/pull/2), `isDraft: false`, branch
+`ci-remediate/40445192098`, one attempt.
+
 ## Teardown notes
 
 Delete these when done. They are what was created by hand so far.
@@ -519,8 +540,9 @@ Delete these when done. They are what was created by hand so far.
 - S3 `ci-remediator-logs` (us-west-1). Empty it first; a bucket with objects cannot be deleted.
 - ECR `ci-remediator-worker` (us-west-1). Images are deleted with it when forced.
 - GitHub token `ci-fix-demo`. Revoke it in the same settings page.
-- PR #1 and branch `ci-remediate/40444430201` on `agent-demo-inventory`. Close, do not merge,
-  if `main` should keep Bug A for the next demo.
+- PR #1 (`ci-remediate/40444430201`) and PR #2 (`ci-remediate/40445192098`) on
+  `agent-demo-inventory`. Close, do not merge, if `main` should keep Bug A for the next demo.
+  Delete the branches too.
 - Anthropic key `ci-remediator-worker`. Delete it in the Anthropic console.
 - IAM user `ci-remediator-worker`. Delete its access key, then the user.
 - IAM user `ci-remediator-api`. Delete its access key, then the user. Remove the Railway variables.
