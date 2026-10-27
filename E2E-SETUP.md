@@ -26,6 +26,74 @@ which is gitignored.
 Deferred until after the first PR: IRSA instead of stored keys, KEDA, the GitHub deploy role,
 and marking a run `failed` once its retries are used up.
 
+## Before you start: log the AWS CLI in
+
+Every `aws` command in this doc, and every `kubectl --context ci-fix` command, runs as one IAM
+identity on the laptop: the IAM user **`gavin-eks`**. That is separate from the console login
+(root) and from the app's two IAM users, `ci-remediator-worker` and `ci-remediator-api`.
+
+**The CLI is always exactly one identity.** It does not ask who you are. It uses the first
+credentials it finds, in this order:
+
+1. Environment variables `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`).
+2. A named profile: `--profile <name>` on the command, or `export AWS_PROFILE=<name>`.
+3. The `default` profile in `~/.aws/credentials`.
+
+So choosing a user means choosing which credentials are in place. That one identity decides what
+`aws` is allowed to do, and EKS checks the same identity against the cluster's access entries.
+
+**Each person uses their own IAM user.** Someone following this doc in their own AWS account
+creates their own admin IAM user and key, and replaces `gavin-eks` and the account ID
+`304247189135` with theirs. Keys are never shared.
+
+**How it is set up on this laptop.** AWS CLI v2 (`brew install awscli`) with the `default`
+profile holding an access key for `gavin-eks` in `~/.aws/credentials`. No default region is set,
+which is why every command passes `--region us-west-1`.
+
+**Setting it up from scratch, or on another machine:**
+
+1. Console, IAM, Users, `gavin-eks` (or a new admin user), Security credentials, Create access
+   key, "Command Line Interface (CLI)". The setup steps create IAM users, EKS, RDS, and security
+   group rules, so this user needs admin-level permissions. Do not use the root account's keys.
+2. Store the key in the CLI. It asks for the key ID, the secret, a region, and an output format:
+
+   ```bash
+   aws configure            # region us-west-1 here means --region can be left off
+   ```
+
+   This writes `~/.aws/credentials` (the key) and `~/.aws/config` (the region). Neither is in the
+   repo. To keep several identities, use `aws configure --profile <name>` and pick one with
+   `--profile <name>` or `export AWS_PROFILE=<name>`.
+
+3. Check who the CLI is:
+
+   ```bash
+   aws sts get-caller-identity --query Arn --output text
+   # arn:aws:iam::304247189135:user/gavin-eks
+   ```
+
+**How kubectl authenticates.** `aws eks update-kubeconfig` does not store a password. It writes a
+`ci-fix` context that runs `aws --region us-west-1 eks get-token --cluster-name ci-fix` on every
+kubectl call, so kubectl is whoever the AWS CLI is. That identity also needs an EKS access entry
+on the cluster (Step 6). Without one, kubectl gets "the server has asked for the client to provide
+credentials" even though `aws sts get-caller-identity` works.
+
+**The trap: `.env` overrides the profile.** `set -a && source .env` exports `AWS_ACCESS_KEY_ID`
+and `AWS_SECRET_ACCESS_KEY`, and environment variables win over `~/.aws/credentials`. After that,
+`aws` and `kubectl` run as `ci-remediator-worker`, which is denied almost everything. Before any
+setup command:
+
+```bash
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+aws sts get-caller-identity --query Arn --output text   # must be user/gavin-eks
+```
+
+Or source `.env` only inside a subshell, `( set -a && source .env && set +a && ... )`, as the
+database checks in this doc do.
+
+**A safer alternative later.** IAM Identity Center (`aws configure sso`) gives short-lived
+credentials from a browser login instead of a long-lived key in `~/.aws/credentials`.
+
 ## Step 1: Validate runs setup steps
 
 **Problem.** agent-demo-inventory's `ci.yml` runs two steps:
@@ -534,9 +602,7 @@ Roll back with `set image ... :v1`.
 ## Teardown and coming back
 
 **Status: everything is still running on purpose.** Nothing below has been run. Do it when you
-decide to. All commands use the `gavin-eks` profile: open a fresh terminal, or
-`unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY` if `.env` was sourced, and check
-`aws sts get-caller-identity` shows `user/gavin-eks`.
+decide to. All commands run as `gavin-eks`; see "Before you start: log the AWS CLI in".
 
 ### What costs money
 
