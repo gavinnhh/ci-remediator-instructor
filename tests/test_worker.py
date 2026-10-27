@@ -36,7 +36,7 @@ def _isolated_queue(monkeypatch, name: str):
     return sqs, s3, url
 
 
-def test_worker_archives_before_the_graph_and_drops_logs_url(monkeypatch) -> None:
+def test_worker_archives_before_the_graph_and_drops_logs_url(monkeypatch, capsys) -> None:
     sqs, s3, url = _isolated_queue(monkeypatch, "worker-archive")
     row = persist_run(
         {
@@ -65,6 +65,13 @@ def test_worker_archives_before_the_graph_and_drops_logs_url(monkeypatch) -> Non
     attrs = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["All"])["Attributes"]
     assert attrs["ApproximateNumberOfMessages"] == "0"
     assert attrs["ApproximateNumberOfMessagesNotVisible"] == "0"
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == [
+        "run 601: received acme/app",
+        "run 601: logs archived to S3 at runs/acme/app/601/logs.zip",
+        "run 601: done, message deleted",
+    ]
+    assert not any("test-token" in line for line in lines)
 
 
 def test_worker_skips_download_when_the_zip_is_already_stored(monkeypatch) -> None:
@@ -81,7 +88,7 @@ def test_worker_skips_download_when_the_zip_is_already_stored(monkeypatch) -> No
     poll_once()
 
 
-def test_worker_keeps_the_message_when_the_graph_raises(monkeypatch) -> None:
+def test_worker_keeps_the_message_when_the_graph_raises(monkeypatch, capsys) -> None:
     sqs, _, url = _isolated_queue(monkeypatch, "worker-fail")
     row = persist_run({"full_name": "acme/app", "github_run_id": 603, "clone_url": "https://github.com/acme/app.git"})
 
@@ -94,3 +101,6 @@ def test_worker_keeps_the_message_when_the_graph_raises(monkeypatch) -> None:
     poll_once()
     attrs = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["All"])["Attributes"]
     assert attrs["ApproximateNumberOfMessagesNotVisible"] == "1"
+    out = capsys.readouterr().out
+    assert "WARNING: run 603: worker left the message on the queue: graph down" in out
+    assert "done, message deleted" not in out

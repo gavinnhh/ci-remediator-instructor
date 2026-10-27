@@ -8,7 +8,7 @@ import shutil
 import time
 
 from app.agent.graph import graph, initial_state
-from app.agent.nodes import run_dir
+from app.agent.nodes import log, run_dir
 from app.db import init_db
 from app.runs import get_run
 from app.sqs import client, queue_url
@@ -22,11 +22,19 @@ RETRY_SECONDS = 20
 
 
 def process_message(body: dict) -> None:
+    run = body.get("github_run_id")
+    log(run, f"received {body.get('full_name')}")
     row = get_run(body["run_id"])
     if row["status"] in {"succeeded", "needs_manual"}:
+        log(run, f"already {row['status']}, skipped")
         return
     # A redelivery after a crash must not GET logs_url again. That redirect has expired.
-    key = row["log_s3_key"] or archive_logs(body)
+    if row["log_s3_key"]:
+        key = row["log_s3_key"]
+        log(run, f"logs already in S3 at {key}")
+    else:
+        key = archive_logs(body)
+        log(run, f"logs archived to S3 at {key}")
     try:
         graph.invoke(initial_state(body, key))
     finally:
@@ -44,13 +52,20 @@ def poll_once() -> None:
         VisibilityTimeout=VISIBILITY_TIMEOUT,
     )
     for message in response.get("Messages") or []:
+        body: dict = {}
         try:
-            process_message(json.loads(message["Body"]))
+            body = json.loads(message["Body"])
+            process_message(body)
         except Exception as exc:
             # Leave the message. Visibility timeout makes it runnable again.
-            print(f"WARNING: worker left the message on the queue: {exc}", flush=True)
+            print(
+                f"WARNING: run {body.get('github_run_id')}: "
+                f"worker left the message on the queue: {exc}",
+                flush=True,
+            )
             continue
         client().delete_message(QueueUrl=url, ReceiptHandle=message["ReceiptHandle"])
+        log(body.get("github_run_id"), "done, message deleted")
 
 
 def main() -> None:

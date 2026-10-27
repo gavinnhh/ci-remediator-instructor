@@ -18,6 +18,11 @@ def run_dir(run_id: str) -> Path:
     return Path("/tmp") / "ci-remediator" / run_id
 
 
+def log(github_run_id, message: str) -> None:
+    # Never pass a token, the prompt, or test output. Test output lives in the attempts table.
+    print(f"run {github_run_id}: {message}", flush=True)
+
+
 def claim(state: AgentState) -> dict:
     set_status(state["run_id"], "processing")
     return {}
@@ -31,6 +36,7 @@ def prepare(state: AgentState) -> dict:
     clone_at_sha(state["clone_url"], state["head_sha"], repo)
     # The zip is already in S3. Prepare does not call logs_url.
     log_text = read_archived_logs(state["log_s3_key"])
+    log(state["github_run_id"], f"cloned {state['full_name']} at {state['head_sha'][:7]}")
     return {"sandbox_path": str(repo), "log_text": log_text}
 
 
@@ -52,6 +58,7 @@ def remediate(state: AgentState) -> dict:
         "Logs:\n"
         f"{state.get('log_text') or ''}\n"
     )
+    log(state["github_run_id"], f"remediate attempt {state['n']} of {MAX_ATTEMPTS}: claude -p")
     diagnosis = run_claude(prompt, state["sandbox_path"])
     return {"diagnosis": diagnosis}
 
@@ -104,6 +111,9 @@ def validate(state: AgentState) -> dict:
     output, passed = _run_validation(setup, gate, state["sandbox_path"])
     # Same n replaces its row. The next attempt uses n + 1.
     add_attempt(state["run_id"], state["n"], output, passed)
+    commands = ", ".join(" ".join(argv) for argv in [*setup, gate] if argv) or "none"
+    result = "passed" if passed else "failed"
+    log(state["github_run_id"], f"validate attempt {state['n']}: {commands} -> {result}")
     return {"test_output": output, "passed": passed}
 
 
@@ -116,12 +126,17 @@ def decide(state: AgentState) -> dict:
 
 
 def succeed(state: AgentState) -> dict:
-    open_pr(state)
+    url = open_pr(state)
+    if url:
+        log(state["github_run_id"], f"PR opened {url}")
+    else:
+        log(state["github_run_id"], "gate passed with no change, needs_manual, no PR")
     return {}
 
 
 def escalate(state: AgentState) -> dict:
     set_status(state["run_id"], "needs_manual")
+    log(state["github_run_id"], f"{MAX_ATTEMPTS} attempts failed, needs_manual, no PR")
     return {}
 
 
