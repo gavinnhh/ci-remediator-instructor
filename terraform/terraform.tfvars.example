@@ -1,0 +1,6 @@
+# Copy to terraform.tfvars. That file is gitignored.
+region            = "us-east-1"
+github_repository = "gavinnhh/ci-remediator-instructor"
+
+# Leave empty to keep RDS private. The Railway API then cannot reach it.
+db_allowed_cidrs = []

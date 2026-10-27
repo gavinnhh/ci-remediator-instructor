@@ -4,5 +4,9 @@ __pycache__
 .pytest_cache
 .env
 *.db
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars
 *.pyc
 .mypy_cache

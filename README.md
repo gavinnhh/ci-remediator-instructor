@@ -167,6 +167,51 @@ Autoscaling needs KEDA installed in the cluster, and an IAM role on the KEDA ope
 
 Create the Secret once on the cluster, with real values, before the first deploy. The workflow stops if it is missing. On EKS, leave out `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The ServiceAccount role supplies AWS credentials.
 
+## Terraform
+
+`terraform/` creates the AWS side. It has not been applied. Every value the code reads from a placeholder is a Terraform output.
+
+| File | Creates |
+| --- | --- |
+| `network.tf` | VPC, 2 private and 2 public subnets, one NAT gateway |
+| `eks.tf` | EKS cluster, one managed node group, access entry for the GitHub deploy role |
+| `rds.tf` | Postgres 16, private unless `db_allowed_cidrs` is set |
+| `sqs.tf` | Job queue and dead-letter queue. Three receives without a delete moves a message to the DLQ. |
+| `s3.tf` | Private log bucket. `runs/` expires after 90 days. |
+| `ecr.tf` | Worker image repository |
+| `iam.tf` | GitHub OIDC deploy role, worker role, KEDA role, and a SendMessage-only IAM user for Railway |
+| `keda.tf` | KEDA, installed with Helm |
+
+```bash
+cd terraform
+cp terraform.tfvars.example terraform.tfvars
+terraform init
+terraform plan
+terraform apply
+```
+
+| Output | Goes to |
+| --- | --- |
+| `sqs_queue_url` | `SQS_QUEUE_URL` on Railway, in the worker Secret, and as a GitHub variable |
+| `database_url` | `DATABASE_URL` on Railway and in the worker Secret. Read it with `terraform output -raw database_url`. |
+| `s3_bucket` | `AWS_S3_BUCKET` in the worker Secret |
+| `ecr_repository` | `ECR_REPOSITORY` GitHub variable |
+| `eks_cluster_name` | `EKS_CLUSTER_NAME` GitHub variable. This turns on the deploy job. |
+| `github_deploy_role_arn` | `AWS_ROLE_ARN` GitHub variable |
+| `worker_role_arn` | `WORKER_ROLE_ARN` GitHub variable |
+| `region` | `AWS_REGION` |
+| `api_iam_user` | Create an access key for this user in the console, and put it on Railway |
+
+Railway runs outside AWS. With `db_allowed_cidrs` empty, RDS is private and the Railway API cannot reach it. Opening it is a choice you make in `terraform.tfvars`.
+
+State is local, in `terraform/terraform.tfstate`. It contains the database password. It is gitignored. Do not commit it.
+
+EKS, the NAT gateway, and RDS bill by the hour. Tear everything down when you are done:
+
+```bash
+terraform destroy
+```
+
 ## Docker
 
 ```bash
