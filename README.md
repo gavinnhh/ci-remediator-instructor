@@ -218,7 +218,7 @@ kubectl logs -n keda deploy/keda-operator --tail=50 | grep -i -E "sqs|error|deni
 
 ## Terraform
 
-`terraform/` creates the AWS side. It has not been applied. Every value the code reads from a placeholder is a Terraform output.
+`terraform/` creates the AWS side. It has not been applied. Every value the code reads from a placeholder is a Terraform output. Step-by-step instructions, including what to do after `apply` and how to tear down, are in `terraform/README.md`.
 
 | File | Creates |
 | --- | --- |
