@@ -1,4 +1,4 @@
-"""Open one draft pull request. Never merge."""
+"""Open one pull request, ready for review. Never merge."""
 
 from pathlib import Path
 
@@ -9,7 +9,7 @@ from app.agent.github import github_token
 from app.runs import set_pr_url, set_status
 
 
-def open_draft_pr(state: dict) -> str:
+def open_pr(state: dict) -> str:
     repo = Path(state["sandbox_path"])
     status = git(repo, "status", "--porcelain")
     if not status.stdout.strip():
@@ -24,12 +24,12 @@ def open_draft_pr(state: dict) -> str:
     git(repo, "add", "-A")
     git(repo, "commit", "-m", f"Remediate CI run {state['github_run_id']}")
     push_branch(repo, state["clone_url"], branch)
-    url = _create_draft(state, branch)
+    url = _create_pr(state, branch)
     set_pr_url(state["run_id"], url)
     return url
 
 
-def _create_draft(state: dict, branch: str) -> str:
+def _create_pr(state: dict, branch: str) -> str:
     base = state.get("head_branch") or "main"
     response = httpx.post(
         f"https://api.github.com/repos/{state['full_name']}/pulls",
@@ -42,7 +42,6 @@ def _create_draft(state: dict, branch: str) -> str:
             "title": f"Remediate CI run {state['github_run_id']}",
             "head": branch,
             "base": base,
-            "draft": True,
             "body": (state.get("diagnosis") or "")[:6000],
         },
         timeout=30,

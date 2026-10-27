@@ -69,7 +69,7 @@ def _patch_io(monkeypatch, gate_results: list[tuple[str, bool]]) -> dict:
     monkeypatch.setattr("app.agent.nodes.read_archived_logs", lambda key: "AssertionError at the end")
     monkeypatch.setattr("app.agent.nodes.run_claude", fake_claude)
     monkeypatch.setattr("app.agent.nodes.run_gate", fake_gate)
-    monkeypatch.setattr("app.agent.nodes.open_draft_pr", fake_pr)
+    monkeypatch.setattr("app.agent.nodes.open_pr", fake_pr)
     return calls
 
 
@@ -82,6 +82,45 @@ def test_yaml_command_wins_over_claude_name() -> None:
 def test_claude_names_the_command_when_yaml_is_silent() -> None:
     argv = command_for("steps:\n  - run: echo hello\n", "done\nVALIDATE: python -m pytest tests")
     assert argv == ["python", "-m", "pytest", "tests"]
+
+
+def test_setup_steps_before_the_gate_are_kept() -> None:
+    from app.agent.commands import plan_for
+
+    workflow = (
+        "steps:\n"
+        "  - uses: actions/checkout@v5\n"
+        "  - run: make build\n"
+        "  - run: make test\n"
+        "  - run: make install\n"
+    )
+    setup, gate = plan_for(workflow, "")
+    assert setup == [["make", "build"]]
+    assert gate == ["make", "test"]
+
+
+def test_claude_cannot_name_a_setup_step() -> None:
+    from app.agent.commands import plan_for
+
+    setup, gate = plan_for("steps:\n  - run: echo hi\n", "VALIDATE: pip install evil")
+    assert setup == []
+    assert gate is None
+
+
+def test_setup_failure_stops_before_the_gate(monkeypatch) -> None:
+    from app.agent.nodes import _run_validation
+
+    ran: list[list[str]] = []
+
+    def fake_gate(argv: list[str], cwd: str) -> tuple[str, bool]:
+        ran.append(argv)
+        return "pip exploded", False
+
+    monkeypatch.setattr("app.agent.nodes.run_gate", fake_gate)
+    output, passed = _run_validation([["make", "build"]], ["make", "test"], "/tmp")
+    assert not passed
+    assert ran == [["make", "build"]]
+    assert output.startswith("setup failed: make build")
 
 
 def test_unlisted_command_is_refused() -> None:
@@ -105,6 +144,54 @@ def test_token_is_added_only_on_the_clone_url() -> None:
     assert authed == "https://x-access-token:sekret@github.com/acme/app.git"
 
 
+def test_pr_opens_ready_for_review(monkeypatch) -> None:
+    from app.agent import pr
+
+    sent = {}
+
+    class Response:
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict:
+            return {"html_url": "https://github.com/acme/app/pull/1"}
+
+    def fake_post(url, **kwargs):
+        sent.update(kwargs["json"])
+        return Response()
+
+    monkeypatch.setenv("GITHUB_TOKEN", "sekret")
+    monkeypatch.setattr(pr.httpx, "post", fake_post)
+    state = {"full_name": "acme/app", "github_run_id": 7, "head_branch": "main"}
+    assert pr._create_pr(state, "ci-remediate/7") == "https://github.com/acme/app/pull/1"
+    assert not sent.get("draft")
+    assert sent["base"] == "main"
+
+
+def test_git_error_keeps_the_reason_but_not_the_token(monkeypatch, tmp_path) -> None:
+    import subprocess
+
+    import pytest
+
+    from app.agent import git as git_module
+
+    stderr = (
+        "remote: Permission to acme/app.git denied.\n"
+        "fatal: unable to access 'https://x-access-token:sekret@github.com/acme/app.git/': 403"
+    )
+    monkeypatch.setenv("GITHUB_TOKEN", "sekret")
+    monkeypatch.setattr(
+        git_module.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 128, "", stderr),
+    )
+    with pytest.raises(RuntimeError) as raised:
+        git_module.git(tmp_path, "push", "--quiet", "x", "HEAD:refs/heads/b")
+    message = str(raised.value)
+    assert message.startswith("git push failed: remote: Permission to acme/app.git denied.")
+    assert "sekret" not in message
+
+
 def test_claude_and_gate_do_not_get_worker_secrets(monkeypatch) -> None:
     from app.agent.sandbox_env import sandbox_env
 
@@ -117,7 +204,7 @@ def test_claude_and_gate_do_not_get_worker_secrets(monkeypatch) -> None:
     assert not {"GITHUB_TOKEN", "DATABASE_URL", "AWS_SECRET_ACCESS_KEY"} & claude.keys()
 
 
-def test_retry_returns_to_remediate_then_opens_a_draft(monkeypatch) -> None:
+def test_retry_returns_to_remediate_then_opens_a_pr(monkeypatch) -> None:
     row = _seed(501)
     calls = _patch_io(monkeypatch, [("nope\n", False), ("ok\n", True)])
     result = graph.invoke(initial_state(_message(row, 501), row["log_s3_key"]))

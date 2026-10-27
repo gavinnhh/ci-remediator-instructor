@@ -24,9 +24,14 @@ def git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         env=_git_env(),
     )
     if completed.returncode != 0:
-        # stderr can contain the tokenized remote. Leave it off the exception.
-        raise RuntimeError(f"git {args[0]} failed")
+        raise RuntimeError(f"git {args[0]} failed: {_redact(completed.stderr.strip())}")
     return completed
+
+
+def _redact(text: str) -> str:
+    # stderr can contain the tokenized remote.
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    return text.replace(token, "***") if token else text
 
 
 def authed_clone_url(clone_url: str, token: str) -> str:

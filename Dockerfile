@@ -3,8 +3,9 @@ FROM python:3.12-slim
 WORKDIR /app
 
 # git and curl are for the worker: clone, and the Claude Code installer.
+# make runs the target repo's own build and test targets in validate.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git curl ca-certificates \
+    && apt-get install -y --no-install-recommends git curl ca-certificates make \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

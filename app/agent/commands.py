@@ -1,4 +1,7 @@
-"""Pick the one gate command. YAML first. Claude may only name one."""
+"""Pick the gate command and the setup that must run before it.
+
+YAML first. Claude may only name the gate, never a setup step.
+"""
 
 import shlex
 
@@ -16,6 +19,21 @@ PREFIXES = (
     ("cargo", "test"),
     ("mvn", "test"),
     ("make", "test"),
+)
+
+# Dependency installs a workflow runs before its tests. Without them the gate
+# fails on a missing venv or package, not on the code Claude changed.
+SETUP_PREFIXES = (
+    ("make", "build"),
+    ("make", "install"),
+    ("pip", "install"),
+    ("python", "-m", "pip", "install"),
+    ("python3", "-m", "pip", "install"),
+    ("npm", "ci"),
+    ("npm", "install"),
+    ("pnpm", "install"),
+    ("yarn", "install"),
+    ("go", "mod", "download"),
 )
 
 
@@ -44,14 +62,14 @@ def run_scripts(workflow_text: str) -> list[str]:
     return scripts
 
 
-def match_allowlist(command: str | None) -> list[str] | None:
+def match_allowlist(command: str | None, prefixes=PREFIXES) -> list[str] | None:
     if not command:
         return None
     try:
         argv = shlex.split(command)
     except ValueError:
         return None
-    for prefix in PREFIXES:
+    for prefix in prefixes:
         if argv[: len(prefix)] == list(prefix):
             return argv
     return None
@@ -65,8 +83,17 @@ def named_by_claude(diagnosis: str) -> str | None:
 
 
 def command_for(workflow_text: str, diagnosis: str) -> list[str] | None:
+    return plan_for(workflow_text, diagnosis)[1]
+
+
+def plan_for(workflow_text: str, diagnosis: str) -> tuple[list[list[str]], list[str] | None]:
+    """Return (setup, gate). Setup is every allowlisted install before the YAML gate."""
+    setup: list[list[str]] = []
     for script in run_scripts(workflow_text):
-        argv = match_allowlist(script)
-        if argv:
-            return argv
-    return match_allowlist(named_by_claude(diagnosis))
+        gate = match_allowlist(script)
+        if gate:
+            return setup, gate
+        step = match_allowlist(script, SETUP_PREFIXES)
+        if step:
+            setup.append(step)
+    return setup, match_allowlist(named_by_claude(diagnosis))

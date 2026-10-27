@@ -123,7 +123,7 @@ def set_log_s3_key(run_id: str, log_s3_key: str) -> None:
 
 
 def set_pr_url(run_id: str, pr_url: str) -> None:
-    # Opening the draft PR is the successful end of the run.
+    # Opening the PR is the successful end of the run.
     with session_scope() as session:
         row = session.get(Run, run_id)
         if row is None:

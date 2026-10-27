@@ -5,10 +5,10 @@ import subprocess
 from pathlib import Path
 
 from app.agent.claude import run_claude
-from app.agent.commands import command_for
+from app.agent.commands import plan_for
 from app.agent.git import clone_at_sha
 from app.agent.logs import read_archived_logs
-from app.agent.pr import open_draft_pr
+from app.agent.pr import open_pr
 from app.agent.sandbox_env import sandbox_env
 from app.agent.state import MAX_ATTEMPTS, AgentState
 from app.runs import add_attempt, set_status
@@ -88,13 +88,20 @@ def run_gate(argv: list[str], cwd: str) -> tuple[str, bool]:
     return output, completed.returncode == 0
 
 
+def _run_validation(setup: list[list[str]], gate: list[str] | None, cwd: str) -> tuple[str, bool]:
+    if gate is None:
+        return "no allowlisted test command", False
+    # Setup runs every attempt. Claude may have changed the dependency list.
+    for step in setup:
+        output, ok = run_gate(step, cwd)
+        if not ok:
+            return f"setup failed: {' '.join(step)}\n{output}", False
+    return run_gate(gate, cwd)
+
+
 def validate(state: AgentState) -> dict:
-    argv = command_for(_workflow_text(state), state.get("diagnosis") or "")
-    if argv is None:
-        output = "no allowlisted test command"
-        passed = False
-    else:
-        output, passed = run_gate(argv, state["sandbox_path"])
+    setup, gate = plan_for(_workflow_text(state), state.get("diagnosis") or "")
+    output, passed = _run_validation(setup, gate, state["sandbox_path"])
     # Same n replaces its row. The next attempt uses n + 1.
     add_attempt(state["run_id"], state["n"], output, passed)
     return {"test_output": output, "passed": passed}
@@ -109,7 +116,7 @@ def decide(state: AgentState) -> dict:
 
 
 def succeed(state: AgentState) -> dict:
-    open_draft_pr(state)
+    open_pr(state)
     return {}
 
 
