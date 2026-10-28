@@ -21,10 +21,11 @@ which is gitignored.
 | 8 | Railway variables | Done |
 | 9 | Worker on EKS | Done by hand from the laptop. deploy-worker workflow deferred |
 | 10 | Trigger a failure and watch for the draft PR | Done, [PR #1](https://github.com/gavinnhh/agent-demo-inventory/pull/1) |
-| 11 | Tear down | Not done, on purpose. See "Teardown and coming back" |
+| 11 | KEDA autoscaling on SQS depth | Installed, Simple step 8 |
+| 12 | Tear down | Not done, on purpose. See "Teardown and coming back" |
 
-Deferred until after the first PR: IRSA instead of stored keys, KEDA (written up as Simple step
-8, not installed), the GitHub deploy role, and marking a run `failed` once its retries are used up.
+Deferred until after the first PR: IRSA instead of stored keys, the GitHub deploy role, and
+marking a run `failed` once its retries are used up.
 
 ## Before you start: log the AWS CLI in
 
@@ -599,9 +600,9 @@ Roll back with `set image ... :v1`.
 [PR #2](https://github.com/gavinnhh/agent-demo-inventory/pull/2), `isDraft: false`, branch
 `ci-remediate/40445192098`, one attempt.
 
-### Simple step 8: KEDA autoscaling (planned, not installed)
+### Simple step 8: KEDA autoscaling
 
-**Status: not done.** Nothing here has been run on `ci-fix`. Today the worker is a fixed 1 Pod.
+**Status: installed.** KEDA 2.21.0 on `ci-fix`. The worker scales from 1 to 10 Pods on SQS depth.
 How KEDA and the HPA work is in README section "Autoscaling".
 
 **The plan for the hand-built cluster.** `k8s/worker-scaledobject.yaml` authenticates KEDA with
@@ -609,14 +610,18 @@ How KEDA and the HPA work is in README section "Autoscaling".
 path skipped IRSA. Instead, KEDA reads the worker's existing keys from the `ci-remediator-worker`
 Secret. That IAM user already has `sqs:GetQueueAttributes`, the only permission KEDA needs.
 
-1. Install KEDA. No Helm needed. Wait for its three Pods:
+1. Install KEDA. No Helm needed. Pick a release that supports the cluster's Kubernetes version
+   (1.36 here). Wait for its three Pods:
 
    ```bash
    kubectl --context ci-fix apply --server-side \
-     -f https://github.com/kedacore/keda/releases/download/v2.16.1/keda-2.16.1.yaml
-   kubectl --context ci-fix -n keda get pods   # keda-operator, keda-operator-metrics-apiserver, keda-admission-webhooks
-   kubectl --context ci-fix get crd scaledobjects.keda.sh
+     -f https://github.com/kedacore/keda/releases/download/v2.21.0/keda-2.21.0.yaml
+   kubectl --context ci-fix -n keda wait --for=condition=Available deploy --all --timeout=240s
+   kubectl --context ci-fix -n keda get pods   # keda-admission, keda-metrics-apiserver, keda-operator
+   kubectl --context ci-fix get apiservice v1beta1.external.metrics.k8s.io   # AVAILABLE True
    ```
+
+   `keda-operator` may show 1 restart. It starts before its certificate is ready.
 
 2. A `TriggerAuthentication` that reads keys from the Secret, instead of the repo's
    `podIdentity` version:
@@ -639,15 +644,40 @@ Secret. That IAM user already has `sqs:GetQueueAttributes`, the only permission 
    EOF
    ```
 
-3. The `ScaledObject` from the repo, with the queue and region filled in. Skip the file's
-   `TriggerAuthentication` document, since step 2 replaced it:
+3. The `ScaledObject` from `k8s/worker-scaledobject.yaml`, with the queue and region filled in.
+   Only the `ScaledObject` document, since step 2 replaced the file's `TriggerAuthentication`:
 
    ```bash
-   sed "s#SQS_QUEUE_URL_PLACEHOLDER#https://sqs.us-west-1.amazonaws.com/304247189135/ci-fix-sqs#; s#AWS_REGION_PLACEHOLDER#us-west-1#" \
-     k8s/worker-scaledobject.yaml \
-     | awk 'BEGIN{RS="---\n"; ORS="---\n"} /kind: ScaledObject/' \
-     | kubectl --context ci-fix apply -f -
+   cat <<'EOF' | kubectl --context ci-fix apply -f -
+   apiVersion: keda.sh/v1alpha1
+   kind: ScaledObject
+   metadata:
+     name: ci-remediator-worker
+     namespace: ci-remediator
+   spec:
+     scaleTargetRef:
+       name: ci-remediator-worker
+     minReplicaCount: 1
+     maxReplicaCount: 10
+     advanced:
+       horizontalPodAutoscalerConfig:
+         behavior:
+           scaleDown:
+             stabilizationWindowSeconds: 300
+     triggers:
+       - type: aws-sqs-queue
+         authenticationRef:
+           name: ci-remediator-sqs
+         metadata:
+           queueURL: https://sqs.us-west-1.amazonaws.com/304247189135/ci-fix-sqs
+           awsRegion: us-west-1
+           queueLength: "1"
+   EOF
    ```
+
+   No `pollingInterval` or `cooldownPeriod`. With `minReplicaCount: 1`, KEDA 2.21 warns that they
+   do not affect scaling. The HPA reads the metric itself, and `stabilizationWindowSeconds`
+   decides how long it waits before removing Pods.
 
 4. Check it, as in README "Autoscaling":
 
@@ -656,6 +686,9 @@ Secret. That IAM user already has `sqs:GetQueueAttributes`, the only permission 
    kubectl --context ci-fix -n ci-remediator get hpa            # keda-hpa-ci-remediator-worker, TARGETS 0/1 (avg)
    kubectl --context ci-fix -n keda logs deploy/keda-operator --tail=50 | grep -i -E "sqs|error|denied"
    ```
+
+   `TARGETS 0/1` means KEDA read the queue. `<unknown>/1` means it could not: check the
+   Secret's keys and the operator log.
 
 5. Load test. Trigger 3 CI runs back to back on `agent-demo-inventory` (Actions, ci, Run
    workflow, three times) and watch:
@@ -669,12 +702,19 @@ Secret. That IAM user already has `sqs:GetQueueAttributes`, the only permission 
    Expected: 3 PRs, then back to 1 Pod about 5 minutes after the queue reaches 0. Close the PRs
    without merging afterwards.
 
+   **Result.** Runs 40630927379, 40630929906, and 40630932838, started with
+   `gh workflow run ci.yml -R gavinnhh/agent-demo-inventory --ref main` three times. The HPA read
+   `3/1` and scaled to 3 Pods. Auto Mode added a `general-purpose` node for the Pending one. Each
+   Pod took one run and opened PRs #9, #10, and #11 in about a minute. The queue reached 0, and
+   5 minutes later the HPA went back to 1 Pod. It removed the oldest Pod and kept a new one: the
+   HPA does not choose which Pod to stop.
+
 **Undo**, without touching the worker:
 
 ```bash
 kubectl --context ci-fix -n ci-remediator delete scaledobject ci-remediator-worker   # also deletes the HPA
 kubectl --context ci-fix -n ci-remediator delete triggerauthentication ci-remediator-sqs
-kubectl --context ci-fix delete --server-side -f https://github.com/kedacore/keda/releases/download/v2.16.1/keda-2.16.1.yaml
+kubectl --context ci-fix delete -f https://github.com/kedacore/keda/releases/download/v2.21.0/keda-2.21.0.yaml
 ```
 
 Deleting the ScaledObject leaves the Deployment at whatever replica count the HPA last set. Run

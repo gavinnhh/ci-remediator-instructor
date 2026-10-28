@@ -20,8 +20,13 @@ spec:
     name: ci-remediator-worker
   minReplicaCount: 1
   maxReplicaCount: 10
-  pollingInterval: 30
-  cooldownPeriod: 300
+  # With minReplicaCount 1, KEDA's pollingInterval and cooldownPeriod do not affect scaling.
+  # The HPA reads the metric itself, and this window controls how fast it scales down.
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
   triggers:
     - type: aws-sqs-queue
       authenticationRef:

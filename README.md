@@ -177,8 +177,8 @@ Each worker Pod takes one SQS message at a time (`MaxNumberOfMessages=1`), so th
 
 | Piece | Job |
 | --- | --- |
-| KEDA operator | Every `pollingInterval` (30s), calls SQS `GetQueueAttributes` and adds visible and in-flight messages. Creates and updates the HPA. Handles 0 to 1 Pods, which an HPA cannot. |
-| KEDA metrics server | Serves that count on the external metrics API. |
+| KEDA operator | Calls SQS `GetQueueAttributes` and adds visible and in-flight messages. Creates and updates the HPA. Handles 0 to 1 Pods, which an HPA cannot. |
+| KEDA metrics server | Serves that count on the external metrics API. When the HPA asks (about every 15s), it gets a fresh count from the operator. |
 | HPA `keda-hpa-ci-remediator-worker` | Desired Pods = ceil(count / `queueLength`), between min 1 and max 10. Scales up at once, waits 5 minutes before scaling down. |
 | Deployment | Creates or removes Pods. It has no `replicas` field, so a deploy does not reset the HPA's count. |
 | EKS (Auto Mode, or a node group) | Adds a node when new Pods are Pending, removes it when idle. |
@@ -186,10 +186,10 @@ Each worker Pod takes one SQS message at a time (`MaxNumberOfMessages=1`), so th
 
 Do not add a second HPA for this Deployment. Two HPAs on one Deployment fight over the replica count.
 
-**What KEDA is.** An application in the `keda` namespace: Deployments `keda-operator`, `keda-operator-metrics-apiserver`, and `keda-admission-webhooks`. Installing it adds the `ScaledObject`, `ScaledJob`, and `TriggerAuthentication` resource types, and registers the metrics server for external metrics. Until then `kubectl apply -f k8s/worker-scaledobject.yaml` fails, because the cluster does not know `ScaledObject`. That is why the workflow checks for the CRD first. `terraform/keda.tf` installs it with Helm. Without Helm:
+**What KEDA is.** An application in the `keda` namespace: Deployments `keda-operator`, `keda-metrics-apiserver`, and `keda-admission`. Installing it adds the `ScaledObject`, `ScaledJob`, and `TriggerAuthentication` resource types, and registers the metrics server for external metrics. Until then `kubectl apply -f k8s/worker-scaledobject.yaml` fails, because the cluster does not know `ScaledObject`. That is why the workflow checks for the CRD first. `terraform/keda.tf` installs it with Helm. Without Helm:
 
 ```bash
-kubectl apply --server-side -f https://github.com/kedacore/keda/releases/download/v2.16.1/keda-2.16.1.yaml
+kubectl apply --server-side -f https://github.com/kedacore/keda/releases/download/v2.21.0/keda-2.21.0.yaml
 ```
 
 **Example: 5 CI failures at once.** 5 messages arrive. The one Pod takes 1, so 4 visible and 1 in flight. KEDA reads 5, the HPA sets 5 replicas, 4 new Pods go Pending, and EKS adds nodes. Each new Pod takes one message. While repairs run the count stays 5, because in-flight messages count. As each Pod deletes its message the count falls. About 5 minutes after it reaches 0, the HPA goes back to 1 Pod.
