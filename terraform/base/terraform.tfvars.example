@@ -1,0 +1,4 @@
+# Optional. The defaults already match these values.
+# cp terraform.tfvars.example terraform.tfvars
+name   = "ci-tf"
+region = "us-west-1"

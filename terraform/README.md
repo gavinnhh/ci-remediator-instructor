@@ -1,33 +1,56 @@
 # Terraform
 
-Creates the whole AWS side in one `apply` and removes it in one `destroy`. It has been validated
-(`terraform validate`) but never applied.
+Builds the AWS side so the demo can be torn down after class and brought back before the next one.
+Terraform manages AWS only. Railway, GitHub, and what runs inside the cluster are not in it:
+`scripts/demo-up.sh` deploys the cluster side with `kubectl`, the same commands as
+`../E2E-SETUP.md`.
 
 This is a separate stack from the one built by hand in the console (`ci-fix`, `ci-fix-sqs`,
-`database-1`; see `../E2E-SETUP.md`). Terraform does not know about those and will not touch them.
+`database-1`). Every name here starts with `ci-tf`, so the two never collide, and Terraform does
+not touch the hand-built one.
 
-## What it creates
+**Status: written, not applied.** Nothing in this folder has been run yet.
 
-| File | Creates |
+## Two layers
+
+| Layer | Folder | Creates | Lifetime | Cost while it exists |
+| --- | --- | --- | --- | --- |
+| Base | `base/` | SQS queue and DLQ, S3 log bucket, ECR repository, IAM policies, the Railway IAM user, the database password | Created once, kept | About $0. Cents for stored images. |
+| Demo | `demo/` | RDS Postgres, EKS Auto Mode cluster, IAM roles for the worker and KEDA ServiceAccounts | `demo-up.sh` / `demo-down.sh` | Roughly $5 to $7 a day: EKS control plane, Auto Mode nodes, RDS |
+
+Why two: everything Railway points at lives in the base layer or never changes. The queue URL and
+the Railway access key are in the base. The database is recreated with the same identifier and the
+same password, and RDS gives it the same endpoint, so `DATABASE_URL` is the same too. Railway is
+set up once and never touched again.
+
+On `demo-down.sh`, the run history in Postgres is lost. The archived logs in S3 stay.
+
+```text
+scripts/demo-up.sh
+  1. terraform apply (demo)            RDS, EKS, IAM roles. The base layer too, on the first run.
+  2. aws eks update-kubeconfig         kubectl context ci-tf
+  3. kubectl apply KEDA 2.21.0         and give its ServiceAccount the KEDA role
+  4. kubectl create secret             DATABASE_URL from Terraform, tokens from .env, no AWS keys
+  5. kubectl apply k8s/                the worker, from the newest image in ECR
+  6. kubectl apply ScaledObject        scale on queue depth
+
+scripts/demo-down.sh
+  1. kubectl delete                    worker and KEDA, so Auto Mode drains its nodes
+  2. terraform destroy (demo)          the base layer stays
+```
+
+## Design choices
+
+| Choice | Why |
 | --- | --- |
-| `network.tf` | VPC, 2 private and 2 public subnets, one NAT gateway |
-| `eks.tf` | EKS cluster with one managed node group (t3.large, 1 to 3 nodes), IRSA, admin access for whoever runs `apply`, and an access entry for the GitHub deploy role |
-| `rds.tf` | Postgres 16, db.t4g.micro, database `ci_remediator`, user `ci`, random password. Private unless `db_allowed_cidrs` is set. |
-| `sqs.tf` | Job queue and a dead-letter queue. Three receives without a delete moves a message to the DLQ. |
-| `s3.tf` | Private, encrypted log bucket `<name>-logs-<account id>`. `runs/` expires after 90 days. |
-| `ecr.tf` | Worker image repository |
-| `iam.tf` | GitHub OIDC provider and deploy role, worker role (IRSA), KEDA role (IRSA), and a SendMessage-only IAM user for Railway |
-| `keda.tf` | KEDA, installed with Helm into the new cluster |
+| Default VPC, public subnets, no NAT gateway | Same as the hand-built stack. Nodes reach GitHub, Anthropic, SQS, and S3 directly. A NAT gateway costs about $1 a day and is not needed. |
+| RDS public, port 5432 open | Railway runs outside AWS with no fixed IP. The 32-character password protects it. `db_allowed_cidrs` narrows it. |
+| EKS Auto Mode, `general-purpose` pool | Same as the hand-built cluster. AWS adds a node when Pods are Pending. The image is amd64 only, and this pool runs amd64. |
+| IRSA for the worker and KEDA | No AWS keys in the cluster. The Secret holds only `DATABASE_URL`, the queue and bucket names, `GITHUB_TOKEN`, and `ANTHROPIC_API_KEY`. |
+| No final snapshot, no backups | Demo data. `destroy` leaves nothing behind and nothing to pay for. |
+| No GitHub deploy role | The worker image is pushed by hand. `.github/workflows/deploy-worker.yml` stays off. |
 
-Not created, on purpose: any secret. The worker Secret, the Railway access key, the GitHub token,
-and the Anthropic key stay out of Terraform so they are never written to the state file.
-
-## Cost
-
-Roughly $8 to $10 a day while it exists: the EKS control plane (~$2.40/day), one t3.large node,
-the NAT gateway (~$1/day plus data), and RDS. Run `terraform destroy` when done.
-
-## 1. Prerequisites
+## Prerequisites
 
 **Terraform 1.6 or newer:**
 
@@ -37,211 +60,139 @@ brew install hashicorp/tap/terraform
 terraform version
 ```
 
-The `hashicorp/terraform` Docker image works for `fmt`, `validate`, and `plan`, but not for
-`apply`. Installing KEDA calls `aws eks get-token`, and that image has no AWS CLI.
-
-**The AWS CLI, logged in as an admin IAM user.** Terraform uses the same credentials as `aws`.
-See "Before you start: log the AWS CLI in" in `../E2E-SETUP.md`.
+**The AWS CLI, logged in as your admin IAM user** (`gavin-eks`). Terraform and kubectl use the
+same credentials. See "Before you start: log the AWS CLI in" in `../E2E-SETUP.md`.
 
 ```bash
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN   # in case .env was sourced
-aws sts get-caller-identity --query Arn --output text             # must be your admin user
+aws sts get-caller-identity --query Arn --output text             # .../user/gavin-eks
 ```
 
-Whoever runs `apply` becomes admin on the new cluster (`enable_cluster_creator_admin_permissions`),
-so kubectl works afterwards without a manual access entry.
+Both scripts refuse to run if `AWS_ACCESS_KEY_ID` is set in the shell.
 
-**`kubectl` and `gh`** (GitHub CLI, logged in with `gh auth login`) for the steps after `apply`.
+**kubectl, Docker with buildx, and `.env`** at the repo root with `GITHUB_TOKEN` and
+`ANTHROPIC_API_KEY`. The scripts read only those two from it.
 
-## 2. Configure
+## First-time setup
+
+Once. After this, the demo is only `demo-up.sh` and `demo-down.sh`.
+
+### 1. Create the base layer
 
 ```bash
-cd terraform
-cp terraform.tfvars.example terraform.tfvars
+terraform -chdir=terraform/base init
+terraform -chdir=terraform/base plan
+terraform -chdir=terraform/base apply
+terraform -chdir=terraform/base output
 ```
 
-Edit `terraform.tfvars`. It is gitignored.
+Every line in the plan should be `+ create`. `demo-up.sh` also does this on its first run and then
+stops, so the next two steps happen before the cluster is built.
 
-```hcl
-name              = "ci-tf"
-region            = "us-west-1"
-github_repository = "gavinnhh/ci-remediator-instructor"
+### 2. Push the worker image
 
-# Railway runs outside AWS. Empty keeps RDS private, and the Railway API cannot reach it.
-db_allowed_cidrs = ["0.0.0.0/0"]
-```
-
-| Variable | Default | Notes |
-| --- | --- | --- |
-| `name` | `ci-remediator` | Prefix for every resource. **Change it while the hand-built stack exists.** With the default, `aws_iam_user.api` is `ci-remediator-api`, which was already created by hand, and `apply` fails. `ci-tf` keeps every name separate. |
-| `region` | `us-east-1` | `us-west-1` matches the hand-built stack. |
-| `github_repository` | `gavinnhh/ci-remediator-instructor` | The only repo allowed to assume the deploy role, and only from pushes to `main`. Never `agent-demo-inventory`. |
-| `db_allowed_cidrs` | `[]` | `["0.0.0.0/0"]` moves RDS to public subnets and opens 5432. The 32-character password still protects it. Needed for Railway. |
-| `kubernetes_version` | `1.33` | |
-| `node_instance_type` | `t3.large` | |
-| `node_max_size` | `3` | Caps nodes. KEDA can ask for 10 worker Pods; only what fits runs. |
-| `db_instance_class` | `db.t4g.micro` | |
-| `log_retention_days` | `90` | S3 lifecycle on `runs/`. |
-
-## 3. Plan and apply
+The base layer has a new, empty ECR repository, `ci-tf-worker`. Tags are immutable: push `v1`,
+then `v2`, never the same tag twice.
 
 ```bash
-terraform init      # downloads the aws, helm, and random providers and the EKS, VPC, IAM modules
-terraform fmt -check
-terraform validate
-terraform plan -out tfplan
+REPO=$(terraform -chdir=terraform/base output -raw ecr_repository_url)
+aws ecr get-login-password --region us-west-1 | docker login --username AWS --password-stdin "${REPO%%/*}"
+docker buildx build --platform linux/amd64 -t "$REPO:v1" --push .
 ```
 
-Read the plan. On a first apply every line is `+ create`; the VPC, EKS, and IAM modules add many
-resources beyond the ones written in these files. Anything showing
-`- destroy` or `~ update` on a first run means the state or the names are not what you expect.
+`demo-up.sh` deploys the most recently pushed tag. `IMAGE_TAG=v1 scripts/demo-up.sh` picks one.
+
+### 3. Point Railway at this stack
+
+1. IAM console, Users, `ci-tf-api`, Security credentials, Create access key, "Application running
+   outside AWS". It is created in the console so the secret never enters Terraform state.
+2. Railway, the API service, Variables:
+
+   | Variable | Value |
+   | --- | --- |
+   | `SQS_QUEUE_URL` | `terraform -chdir=terraform/base output -raw sqs_queue_url` |
+   | `AWS_REGION` | `us-west-1` |
+   | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The `ci-tf-api` key from step 1 |
+   | `DATABASE_URL` | `terraform -chdir=terraform/demo output -raw database_url`, after the first `demo-up.sh` |
+
+   Saving variables redeploys the service. No `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, or
+   `AWS_S3_BUCKET` on Railway.
+
+From this moment Railway sends to the `ci-tf` queue, not `ci-fix-sqs`. The hand-built worker on
+`ci-fix` stops getting jobs. Delete the hand-built stack whenever you decide
+(`../E2E-SETUP.md`, "Teardown and coming back").
+
+## Bring the demo up
 
 ```bash
-terraform apply tfplan
+scripts/demo-up.sh
 ```
 
-Takes 15 to 25 minutes. EKS is most of it, RDS about 5 minutes in parallel. If it fails partway,
-fix the cause and run `terraform apply` again; it continues from what exists.
-
-## 4. Outputs
+About 15 to 20 minutes, almost all of it EKS. Terraform shows its plan and asks for `yes`. The
+script then prints the Pods, the ScaledObject, and the HPA. Check:
 
 ```bash
-terraform output
-terraform output -raw database_url   # sensitive, so hidden from the plain list
-```
-
-| Output | Goes to |
-| --- | --- |
-| `region` | `AWS_REGION` everywhere |
-| `sqs_queue_url` | `SQS_QUEUE_URL` on Railway, in the worker Secret, and as a GitHub variable |
-| `database_url` | `DATABASE_URL` on Railway and in the worker Secret |
-| `s3_bucket` | `AWS_S3_BUCKET` in the worker Secret |
-| `ecr_repository` | `ECR_REPOSITORY` GitHub variable |
-| `eks_cluster_name` | `EKS_CLUSTER_NAME` GitHub variable. Setting it turns on the deploy job. |
-| `github_deploy_role_arn` | `AWS_ROLE_ARN` GitHub variable |
-| `worker_role_arn` | `WORKER_ROLE_ARN` GitHub variable. Goes on the worker ServiceAccount. |
-| `api_iam_user` | Create its access key in the console and put it on Railway |
-| `sqs_dlq_url` | Not used by the code. Check it when jobs go missing. |
-
-## 5. After apply: connect the app
-
-Run these from `terraform/`.
-
-**Connect kubectl:**
-
-```bash
-aws eks update-kubeconfig --region "$(terraform output -raw region)" \
-  --name "$(terraform output -raw eks_cluster_name)" --alias ci-tf
-kubectl --context ci-tf get nodes
-kubectl --context ci-tf -n keda get pods     # KEDA was installed by apply
-```
-
-**Create the worker Secret.** No AWS keys: the worker gets SQS and S3 access through its
-ServiceAccount role. Only the values Terraform cannot know:
-
-```bash
-kubectl --context ci-tf apply -f ../k8s/namespace.yaml
-kubectl --context ci-tf -n ci-remediator create secret generic ci-remediator-worker \
-  --from-literal=DATABASE_URL="$(terraform output -raw database_url)" \
-  --from-literal=SQS_QUEUE_URL="$(terraform output -raw sqs_queue_url)" \
-  --from-literal=AWS_REGION="$(terraform output -raw region)" \
-  --from-literal=AWS_S3_BUCKET="$(terraform output -raw s3_bucket)" \
-  --from-literal=GITHUB_TOKEN='github_pat_...' \
-  --from-literal=ANTHROPIC_API_KEY='sk-ant-...'
-```
-
-Replace the last two with the real values. They end up in your shell history; `history -d` or a
-fresh terminal afterwards if that matters.
-
-**Set the GitHub repository variables** that turn on `.github/workflows/deploy-worker.yml`:
-
-```bash
-R=gavinnhh/ci-remediator-instructor
-gh variable set AWS_REGION       -R $R -b "$(terraform output -raw region)"
-gh variable set AWS_ROLE_ARN     -R $R -b "$(terraform output -raw github_deploy_role_arn)"
-gh variable set ECR_REPOSITORY   -R $R -b "$(terraform output -raw ecr_repository)"
-gh variable set WORKER_ROLE_ARN  -R $R -b "$(terraform output -raw worker_role_arn)"
-gh variable set SQS_QUEUE_URL    -R $R -b "$(terraform output -raw sqs_queue_url)"
-gh variable set EKS_CLUSTER_NAME -R $R -b "$(terraform output -raw eks_cluster_name)"   # last: this turns the deploy on
-gh variable list -R $R
-```
-
-**Deploy the worker:**
-
-```bash
-gh workflow run deploy-worker.yml -R gavinnhh/ci-remediator-instructor --ref main
-gh run watch -R gavinnhh/ci-remediator-instructor
-kubectl --context ci-tf -n ci-remediator get pods
+kubectl --context ci-tf -n ci-remediator get pods          # 1 worker Running
+kubectl --context ci-tf -n ci-remediator get hpa           # TARGETS 0/1 (avg)
 kubectl --context ci-tf -n ci-remediator logs deploy/ci-remediator-worker -f   # worker ready
-```
-
-The workflow builds the image, pushes it to ECR tagged with the commit sha, applies the
-ServiceAccount with `WORKER_ROLE_ARN`, the Deployment, and the ScaledObject (KEDA is present), and
-waits for the rollout. From now on every push to `main` deploys.
-
-**Railway:**
-
-1. IAM console, Users, the user from `terraform output -raw api_iam_user`, Security credentials,
-   Create access key, "Application running outside AWS". Not created by Terraform, so the secret
-   is not in state.
-2. Railway, the API service, Variables: `DATABASE_URL`, `SQS_QUEUE_URL`, `AWS_REGION` from the
-   outputs, and that user's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. No `GITHUB_TOKEN`,
-   `ANTHROPIC_API_KEY`, or `AWS_S3_BUCKET` on Railway.
-
-**Check end to end:**
-
-```bash
-kubectl --context ci-tf -n ci-remediator get scaledobject   # READY True
-kubectl --context ci-tf -n ci-remediator get hpa            # TARGETS 0/1 (avg)
 gh workflow run ci.yml -R gavinnhh/agent-demo-inventory --ref main
 ```
 
-A PR on `ci-remediate/<run id>` should appear on `agent-demo-inventory` within a few minutes.
+A PR on `ci-remediate/<run id>` appears on `agent-demo-inventory` within a few minutes.
 
-## 6. Tear down
+Running it again on a stack that is already up is safe. It applies the same state and restarts the
+worker, which is also how to deploy a new image: push `v2`, then `scripts/demo-up.sh`.
 
-Remove what Terraform does not own first, or `destroy` can hang on them:
-
-```bash
-gh variable delete EKS_CLUSTER_NAME -R gavinnhh/ci-remediator-instructor   # stops deploys to a cluster that is going away
-kubectl --context ci-tf delete namespace ci-remediator                     # worker, Secret, ScaledObject
-```
-
-Delete the Railway user's access key in the IAM console (`destroy` cannot delete a user that still
-has a key Terraform did not create). Empty the log bucket, which `destroy` refuses to delete while
-it holds objects. ECR has `force_delete = true`, so its images go with it.
+## Take the demo down
 
 ```bash
-aws s3 rm "s3://$(terraform output -raw s3_bucket)" --recursive
+scripts/demo-down.sh
 ```
 
-Then:
+About 10 to 15 minutes. Terraform shows what it will destroy and asks for `yes`. EKS, the nodes,
+and RDS stop billing. While it is down, Railway still answers GitHub with 200, fails to store the
+run, logs a warning, and queues nothing.
+
+## Full teardown
 
 ```bash
-terraform destroy
+scripts/demo-down.sh --all
 ```
 
-About 15 minutes. RDS has `skip_final_snapshot = true`, so the data is gone. Coming back is
-`terraform apply` and section 5 again; the database starts empty and the app creates its tables.
-
-Remove the other GitHub variables if the stack is not coming back:
-`gh variable delete AWS_ROLE_ARN -R gavinnhh/ci-remediator-instructor`, and the same for the rest.
+Also destroys the base layer: the queue, the log bucket and its logs, the ECR images, and the IAM
+users, including the Railway user's console-created key (`force_destroy`). Coming back means the
+whole first-time setup again: a new image push and new Railway values.
 
 ## State
 
-State is local, `terraform/terraform.tfstate`. It contains the database password. It is
-gitignored, along with `terraform.tfvars` and `.terraform/`. Do not commit it, and do not delete
-it while the stack exists: without it Terraform no longer knows what it created, and `destroy`
-cannot clean up. For a team, move it to an S3 backend with locking.
+Each layer keeps local state: `base/terraform.tfstate` and `demo/terraform.tfstate`. Both are
+gitignored. The base state holds the database password, and the demo layer reads it from there.
+
+Do not delete either file while its layer exists. Without it Terraform no longer knows what it
+created, and `destroy` cannot clean up. For a team, move both to an S3 backend with locking.
+
+## Variables
+
+| Layer | Variable | Default | Notes |
+| --- | --- | --- | --- |
+| base | `name` | `ci-tf` | Prefix for every resource in both layers. The demo layer reads it from the base. |
+| base | `region` | `us-west-1` | Same for both layers, read the same way. |
+| base | `log_retention_days` | `90` | S3 deletes `runs/` after this many days. |
+| demo | `kubernetes_version` | `1.36` | Same as `ci-fix`. |
+| demo | `postgres_version` | `18` | Major version. RDS picks the latest minor. |
+| demo | `db_instance_class` | `db.t4g.micro` | |
+| demo | `db_allowed_cidrs` | `["0.0.0.0/0"]` | Who can reach port 5432. Railway needs it open. |
+
+Override in `base/terraform.tfvars` or `demo/terraform.tfvars`, both gitignored.
 
 ## Common errors
 
 | Error | Cause |
 | --- | --- |
-| `EntityAlreadyExists: User with name ci-remediator-api already exists` | `name` is still the default while the hand-built user exists. Set `name = "ci-tf"`. |
-| `EntityAlreadyExists` on the OIDC provider `token.actions.githubusercontent.com` | The account already has one (one per account). Import it: `terraform import aws_iam_openid_connect_provider.github arn:aws:iam::<account>:oidc-provider/token.actions.githubusercontent.com` |
-| `BucketAlreadyExists` | Bucket names are global. The account id suffix normally prevents this; change `name`. |
-| `helm_release.keda`: `Kubernetes cluster unreachable` or `exec: executable aws not found` | `apply` ran without the AWS CLI on PATH, for example in the Terraform Docker image. Run it natively. |
-| kubectl: `the server has asked for the client to provide credentials` | kubectl is a different identity from the one that ran `apply`, often because `.env` was sourced. `unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY`. |
-| `destroy`: `DeleteConflict: Cannot delete entity, must delete access keys first` | The Railway user still has its console-created access key. Delete it in IAM, then `destroy` again. |
-| `destroy`: `BucketNotEmpty` | Empty the bucket (section 6). |
+| `Unable to find remote state` or `Unsupported attribute` on `local.base` | The base layer is not applied. Run first-time setup step 1. |
+| `No image in ...ci-tf-worker` | First-time setup step 2. |
+| `EntityAlreadyExists` on an IAM user or policy | `name` matches something that already exists. Keep `ci-tf` while the hand-built stack exists. |
+| HPA `TARGETS <unknown>/1` | KEDA cannot read the queue. Check the `keda-operator` ServiceAccount has the `eks.amazonaws.com/role-arn` annotation and the operator was restarted after it: rerun `demo-up.sh`. |
+| Worker log: `AccessDenied` on SQS or S3 | The worker Pod started before its ServiceAccount had the role annotation. `kubectl --context ci-tf -n ci-remediator rollout restart deployment/ci-remediator-worker`. |
+| kubectl: `the server has asked for the client to provide credentials` | kubectl runs as a different identity from the one that ran `apply`, often because `.env` was sourced. `unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY`. |
+| `destroy` hangs on the cluster's security group or subnets | Something outside Terraform still uses them, such as a node Auto Mode has not drained. Wait a few minutes and run `demo-down.sh` again. |

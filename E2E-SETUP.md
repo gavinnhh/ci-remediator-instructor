@@ -350,7 +350,7 @@ sent from the laptop with `scripts/local_sqs_check.py`.
 ### Simple step 1: worker IAM user
 
 **Created in the console.** IAM, Users, `ci-remediator-worker`, no console access. Inline policy
-`worker`, the same permissions as `aws_iam_policy.worker` in `terraform/iam.tf`:
+`worker`, the same permissions as `aws_iam_policy.worker` in `terraform/base/iam.tf`:
 
 ```json
 {
@@ -721,8 +721,9 @@ Deleting the ScaledObject leaves the Deployment at whatever replica count the HP
 `kubectl --context ci-fix -n ci-remediator scale deployment/ci-remediator-worker --replicas=1`
 afterwards.
 
-**Later, the full version.** With IRSA (OIDC provider plus the KEDA role from `terraform/iam.tf`)
-the repo's `podIdentity` `TriggerAuthentication` works as written, and no keys are in the cluster.
+**Later, the full version.** With IRSA (OIDC provider plus the KEDA role from
+`terraform/demo/iam.tf`) the repo's `podIdentity` `TriggerAuthentication` works as written, and no
+keys are in the cluster. `scripts/demo-up.sh` sets it up that way.
 
 ## Teardown and coming back
 

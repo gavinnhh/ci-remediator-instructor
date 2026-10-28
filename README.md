@@ -186,7 +186,7 @@ Each worker Pod takes one SQS message at a time (`MaxNumberOfMessages=1`), so th
 
 Do not add a second HPA for this Deployment. Two HPAs on one Deployment fight over the replica count.
 
-**What KEDA is.** An application in the `keda` namespace: Deployments `keda-operator`, `keda-metrics-apiserver`, and `keda-admission`. Installing it adds the `ScaledObject`, `ScaledJob`, and `TriggerAuthentication` resource types, and registers the metrics server for external metrics. Until then `kubectl apply -f k8s/worker-scaledobject.yaml` fails, because the cluster does not know `ScaledObject`. That is why the workflow checks for the CRD first. `terraform/keda.tf` installs it with Helm. Without Helm:
+**What KEDA is.** An application in the `keda` namespace: Deployments `keda-operator`, `keda-metrics-apiserver`, and `keda-admission`. Installing it adds the `ScaledObject`, `ScaledJob`, and `TriggerAuthentication` resource types, and registers the metrics server for external metrics. Until then `kubectl apply -f k8s/worker-scaledobject.yaml` fails, because the cluster does not know `ScaledObject`. That is why the workflow checks for the CRD first. `scripts/demo-up.sh` installs it with:
 
 ```bash
 kubectl apply --server-side -f https://github.com/kedacore/keda/releases/download/v2.21.0/keda-2.21.0.yaml
@@ -200,8 +200,8 @@ kubectl apply --server-side -f https://github.com/kedacore/keda/releases/downloa
 
 | Method | How |
 | --- | --- |
-| `podIdentity: aws` (what `k8s/worker-scaledobject.yaml` uses) | The KEDA operator's ServiceAccount has an IAM role through IRSA. `terraform/iam.tf` creates it as `keda_irsa`. Needs the cluster's OIDC provider. |
-| `secretTargetRef` | A Kubernetes Secret with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Works without IRSA. |
+| `podIdentity: aws` (what `k8s/worker-scaledobject.yaml` uses) | The KEDA operator's ServiceAccount has an IAM role through IRSA. `terraform/demo/iam.tf` creates it as `keda_irsa`, and `scripts/demo-up.sh` annotates the ServiceAccount. Needs the cluster's OIDC provider. |
+| `secretTargetRef` | A Kubernetes Secret with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Works without IRSA. What the hand-built `ci-fix` cluster uses. |
 | `awsRoleArn` | KEDA assumes a named role for this trigger. |
 
 **Check that it works:**
@@ -218,48 +218,20 @@ kubectl logs -n keda deploy/keda-operator --tail=50 | grep -i -E "sqs|error|deni
 
 ## Terraform
 
-`terraform/` creates the AWS side. It has not been applied. Every value the code reads from a placeholder is a Terraform output. Step-by-step instructions, including what to do after `apply` and how to tear down, are in `terraform/README.md`.
+`terraform/` creates the AWS side in two layers, so the demo can be torn down and brought back without touching Railway. It has not been applied yet. Terraform manages AWS only; the scripts deploy the cluster side with `kubectl`. Full instructions are in `terraform/README.md`.
 
-| File | Creates |
-| --- | --- |
-| `network.tf` | VPC, 2 private and 2 public subnets, one NAT gateway |
-| `eks.tf` | EKS cluster, one managed node group, access entry for the GitHub deploy role |
-| `rds.tf` | Postgres 16, private unless `db_allowed_cidrs` is set |
-| `sqs.tf` | Job queue and dead-letter queue. Three receives without a delete moves a message to the DLQ. |
-| `s3.tf` | Private log bucket. `runs/` expires after 90 days. |
-| `ecr.tf` | Worker image repository |
-| `iam.tf` | GitHub OIDC deploy role, worker role, KEDA role, and a SendMessage-only IAM user for Railway |
-| `keda.tf` | KEDA, installed with Helm |
+| Layer | Creates | Lifetime |
+| --- | --- | --- |
+| `terraform/base` | SQS queue and DLQ, S3 log bucket, ECR, IAM policies, the Railway IAM user, the database password | Created once, kept. About $0. |
+| `terraform/demo` | RDS, EKS Auto Mode cluster, IAM roles for the worker and KEDA ServiceAccounts | Up and down per demo |
 
 ```bash
-cd terraform
-cp terraform.tfvars.example terraform.tfvars
-terraform init
-terraform plan
-terraform apply
+scripts/demo-up.sh      # terraform apply, then KEDA, the worker Secret, the worker, the ScaledObject
+scripts/demo-down.sh    # worker and KEDA out, then terraform destroy on the demo layer
+scripts/demo-down.sh --all   # the base layer too
 ```
 
-| Output | Goes to |
-| --- | --- |
-| `sqs_queue_url` | `SQS_QUEUE_URL` on Railway, in the worker Secret, and as a GitHub variable |
-| `database_url` | `DATABASE_URL` on Railway and in the worker Secret. Read it with `terraform output -raw database_url`. |
-| `s3_bucket` | `AWS_S3_BUCKET` in the worker Secret |
-| `ecr_repository` | `ECR_REPOSITORY` GitHub variable |
-| `eks_cluster_name` | `EKS_CLUSTER_NAME` GitHub variable. This turns on the deploy job. |
-| `github_deploy_role_arn` | `AWS_ROLE_ARN` GitHub variable |
-| `worker_role_arn` | `WORKER_ROLE_ARN` GitHub variable |
-| `region` | `AWS_REGION` |
-| `api_iam_user` | Create an access key for this user in the console, and put it on Railway |
-
-Railway runs outside AWS. With `db_allowed_cidrs` empty, RDS is private and the Railway API cannot reach it. Opening it is a choice you make in `terraform.tfvars`.
-
-State is local, in `terraform/terraform.tfstate`. It contains the database password. It is gitignored. Do not commit it.
-
-EKS, the NAT gateway, and RDS bill by the hour. Tear everything down when you are done:
-
-```bash
-terraform destroy
-```
+The database comes back with the same identifier and password, so `DATABASE_URL` does not change. The queue and the Railway access key are in the base layer. Railway is set up once.
 
 ## Docker
 

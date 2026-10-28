@@ -3,6 +3,9 @@ data "aws_caller_identity" "current" {}
 resource "aws_s3_bucket" "logs" {
   # Bucket names are global. The account id keeps this one unique.
   bucket = "${var.name}-logs-${data.aws_caller_identity.current.account_id}"
+
+  # A full teardown (demo-down.sh --all) removes the archived logs with the bucket.
+  force_destroy = true
 }
 
 resource "aws_s3_bucket_public_access_block" "logs" {
