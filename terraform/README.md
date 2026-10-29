@@ -71,7 +71,9 @@ aws sts get-caller-identity --query Arn --output text             # .../user/gav
 Both scripts refuse to run if `AWS_ACCESS_KEY_ID` is set in the shell.
 
 **kubectl, Docker with buildx, and `.env`** at the repo root with `GITHUB_TOKEN` and
-`ANTHROPIC_API_KEY`. The scripts read only those two from it.
+`ANTHROPIC_API_KEY`. The scripts read only those two from it. How to create them is step 7 in
+`../E2E-SETUP.md`. The GitHub token needs Contents and Pull requests read/write, and Actions read,
+on `agent-demo-inventory`.
 
 ## First-time setup
 

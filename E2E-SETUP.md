@@ -1,11 +1,17 @@
 # End-to-end setup log
 
-Goal: a CI run fails in `gavinnhh/agent-demo-inventory`, and a few minutes later a draft PR
-appears on a `ci-remediate/<run id>` branch.
+Goal: a CI run fails in `gavinnhh/agent-demo-inventory`, and a few minutes later a PR, ready for
+review, appears on a `ci-remediate/<run id>` branch.
 
 This is the path taken by hand in the AWS console, not through `terraform/`. Everything lives in
 **us-west-1**, account `304247189135`. No secret is written here. Real values are in `.env`,
 which is gitignored.
+
+> **Don't want to create every AWS resource by hand?** Use [`terraform/README.md`](terraform/README.md)
+> instead. Terraform creates the AWS side, and `scripts/demo-up.sh` / `scripts/demo-down.sh` bring
+> the demo up and take it down. Three sections here still apply to that path: "Before you start:
+> log the AWS CLI in", step 7 (the GitHub token and Anthropic key in `.env`), and the webhook on
+> `agent-demo-inventory`, which is already set up.
 
 ## Checklist
 
@@ -20,7 +26,7 @@ which is gitignored.
 | 7 | GitHub token and Anthropic key | Done |
 | 8 | Railway variables | Done |
 | 9 | Worker on EKS | Done by hand from the laptop. deploy-worker workflow deferred |
-| 10 | Trigger a failure and watch for the draft PR | Done, [PR #1](https://github.com/gavinnhh/agent-demo-inventory/pull/1) |
+| 10 | Trigger a failure and watch for the PR | Done, [PR #1](https://github.com/gavinnhh/agent-demo-inventory/pull/1) |
 | 11 | KEDA autoscaling on SQS depth | Installed, Simple step 8 |
 | 12 | Tear down | Not done, on purpose. See "Teardown and coming back" |
 
