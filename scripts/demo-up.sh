@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Bring the demo up: AWS with Terraform, then the cluster with kubectl.
 #
-#   scripts/demo-up.sh             # newest image in ECR; builds one if ECR is empty
-#   BUILD=1 scripts/demo-up.sh     # build and push the current commit first
-#   IMAGE_TAG=abc1234 scripts/demo-up.sh
+#   scripts/demo-up.sh                      # deploys the code in this folder
+#   IMAGE_TAG=abc1234 scripts/demo-up.sh    # deploys an older image instead, no build
 #
 # Steps:
 #   0. Checks: tools installed, AWS_ACCESS_KEY_ID not set in this shell (a sourced .env would
@@ -13,8 +12,9 @@
 #      missing, prints where to create it and stops.
 #      Base layer: terraform apply on terraform/base (SQS, S3, ECR, IAM, DB password, Railway
 #      key), only when its plan has changes. On later runs it prints "No changes."
-#      Image: builds and pushes the worker image, tagged with the git commit, when ECR is
-#      empty or BUILD=1. Otherwise uses the newest image in ECR. Needs Docker with buildx.
+#      Image: the worker runs the code in this folder. The image is tagged with the git
+#      commit. If ECR already has that tag, it is reused (no Docker needed). Otherwise it is
+#      built and pushed, which needs Docker Desktop running. Uncommitted changes build every run.
 #   1. terraform apply on terraform/demo: RDS, EKS Auto Mode, IAM roles for the worker and
 #      KEDA. Shows the plan and waits for yes. About 15 minutes.
 #   2. aws eks update-kubeconfig: kubectl context ci-tf.
@@ -107,18 +107,21 @@ image_exists() {
     --image-ids "imageTag=$1" >/dev/null 2>&1
 }
 
-# Tags are immutable in ECR, so a tag is a commit. Uncommitted changes get a unique suffix.
+# The worker always runs the code in this folder. Tags are immutable in ECR, so a tag is a
+# commit: an image for the current commit is reused, otherwise it is built. Uncommitted changes
+# get a unique suffix and are built every run.
 build_and_push() {
-  command -v docker >/dev/null || die "docker is not installed"
-  docker buildx version >/dev/null 2>&1 || die "docker buildx is not available"
   TAG="$(git -C "$ROOT" rev-parse --short HEAD)"
   if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ]; then
     TAG="$TAG-dirty-$(date +%Y%m%d%H%M%S)"
   fi
   if image_exists "$TAG"; then
-    step "Image $TAG is already in ECR. Not rebuilding."
+    step "Image $TAG (the current commit) is already in ECR. Not rebuilding."
     return
   fi
+  command -v docker >/dev/null || die "docker is not installed. The code changed since the last image, so it must be built."
+  docker info >/dev/null 2>&1 || die "Docker is not running. Start Docker Desktop and run this again. The code changed since the last image, so it must be built."
+  docker buildx version >/dev/null 2>&1 || die "docker buildx is not available"
   step "Build and push $REPO_URL:$TAG (linux/amd64, a few minutes)"
   aws ecr get-login-password --region "$REGION" \
     | docker login --username AWS --password-stdin "${REPO_URL%%/*}"
@@ -126,15 +129,11 @@ build_and_push() {
 }
 
 # Before the 15-minute apply, so a broken build fails fast.
-NEWEST="$(aws ecr describe-images --region "$REGION" --repository-name "$REPO_NAME" \
-  --query 'sort_by(imageDetails,&imagePushedAt)[-1].imageTags[0]' --output text)"
 if [ -n "${IMAGE_TAG:-}" ]; then
   TAG="$IMAGE_TAG"
   image_exists "$TAG" || die "Image $REPO_URL:$TAG is not in ECR"
-elif [ "${BUILD:-}" = 1 ] || [ -z "$NEWEST" ] || [ "$NEWEST" = "None" ]; then
-  build_and_push
 else
-  TAG="$NEWEST"
+  build_and_push
 fi
 step "Worker image: $REPO_URL:$TAG"
 

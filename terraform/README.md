@@ -28,7 +28,7 @@ On `demo-down.sh`, the run history in Postgres is lost. The archived logs in S3 
 ```text
 scripts/demo-up.sh
   0. terraform apply (base)            only when its plan has changes, e.g. the first run
-     docker buildx --push              when ECR is empty or BUILD=1, tagged with the git commit
+     docker buildx --push              when the code has no image yet, tagged with the git commit
   1. terraform apply (demo)            RDS, EKS, IAM roles
   2. aws eks update-kubeconfig         kubectl context ci-tf
   3. kubectl apply KEDA 2.21.0         and give its ServiceAccount the KEDA role
@@ -95,14 +95,19 @@ asks for `yes`.
    minutes. Uncommitted changes get a `-dirty-<time>` suffix, since ECR tags are immutable.
 3. Then the demo layer, as on every run.
 
-**Later runs** print "No changes." for the base layer, skip the build, and deploy the newest image
-in ECR. After an edit under `terraform/base`, the script shows that plan and asks for `yes` first.
+**Later runs** print "No changes." for the base layer. After an edit under `terraform/base`, the
+script shows that plan and asks for `yes` first.
 
-| Command | Image |
+**The worker always runs the code in this folder.** The image tag is the git commit:
+
+| Your folder | What `demo-up.sh` does |
 | --- | --- |
-| `scripts/demo-up.sh` | Newest in ECR. Builds one only if ECR is empty. |
-| `BUILD=1 scripts/demo-up.sh` | Builds and pushes the current commit first. Reuses it if that tag is already in ECR. |
-| `IMAGE_TAG=7c4d81f scripts/demo-up.sh` | That tag. Stops if it is not in ECR. |
+| Committed, and ECR has an image for this commit | Reuses it. No build, Docker not needed. |
+| Committed, no image for this commit yet | Builds and pushes, a few minutes. Docker Desktop must be running. |
+| Uncommitted changes | Builds a `<commit>-dirty-<time>` image, every run. |
+
+`IMAGE_TAG=7c4d81f scripts/demo-up.sh` deploys an older image instead, without building. It stops
+if that tag is not in ECR. ECR keeps the last 10 images.
 
 At the end the script prints the Pods, the ScaledObject, the HPA, and the five Railway variables
 with their real values, secrets included. Check:
@@ -117,7 +122,7 @@ gh workflow run ci.yml -R gavinnhh/agent-demo-inventory --ref main
 A PR on `ci-remediate/<run id>` appears on `agent-demo-inventory` within a few minutes.
 
 Running it again on a stack that is already up is safe. It applies the same state and restarts the
-worker. To deploy new worker code: commit, then `BUILD=1 scripts/demo-up.sh`.
+worker. To deploy new worker code, commit it and run `scripts/demo-up.sh`.
 
 ### Point Railway at this stack (first run only)
 
@@ -192,8 +197,8 @@ Override in `base/terraform.tfvars` or `demo/terraform.tfvars`, both gitignored.
 | Error | Cause |
 | --- | --- |
 | `Unable to find remote state` or `Unsupported attribute` on `local.base` | The base layer is not applied. `demo-up.sh` applies it when its outputs are missing; check that step did not fail. |
-| `docker is not installed` or `docker buildx is not available` | Start Docker Desktop. The build runs on the first run and with `BUILD=1`. |
-| `Image ...:<tag> is not in ECR` | `IMAGE_TAG` names a tag that was never pushed. Drop it, or use `BUILD=1`. |
+| `Docker is not running` | The code changed since the last image, so it must be built. Start Docker Desktop and rerun. |
+| `Image ...:<tag> is not in ECR` | `IMAGE_TAG` names a tag that was never pushed, or one ECR expired. Drop `IMAGE_TAG`. |
 | `docker login` or push `denied` | The AWS CLI is not `gavin-eks`, or Docker's ECR login expired. Rerun; the script logs in each build. |
 | `EntityAlreadyExists` on an IAM user or policy | `name` matches something that already exists. Keep `ci-tf` while the hand-built stack exists. |
 | HPA `TARGETS <unknown>/1` | KEDA cannot read the queue. Check the `keda-operator` ServiceAccount has the `eks.amazonaws.com/role-arn` annotation and the operator was restarted after it: rerun `demo-up.sh`. |
