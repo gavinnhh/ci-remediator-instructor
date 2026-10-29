@@ -226,7 +226,8 @@ kubectl logs -n keda deploy/keda-operator --tail=50 | grep -i -E "sqs|error|deni
 | `terraform/demo` | RDS, EKS Auto Mode cluster, IAM roles for the worker and KEDA ServiceAccounts | Up and down per demo |
 
 ```bash
-scripts/demo-up.sh      # terraform apply, then KEDA, the worker Secret, the worker, the ScaledObject
+scripts/demo-up.sh      # terraform apply, image build if needed, KEDA, the worker Secret, the worker, the ScaledObject
+BUILD=1 scripts/demo-up.sh   # build and push the current commit first
 scripts/demo-down.sh    # worker and KEDA out, then terraform destroy on the demo layer
 scripts/demo-down.sh --all   # the base layer too
 ```

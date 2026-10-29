@@ -27,7 +27,9 @@ On `demo-down.sh`, the run history in Postgres is lost. The archived logs in S3 
 
 ```text
 scripts/demo-up.sh
-  1. terraform apply (demo)            RDS, EKS, IAM roles. The base layer too, on the first run.
+  0. terraform apply (base)            first run only
+     docker buildx --push              when ECR is empty or BUILD=1, tagged with the git commit
+  1. terraform apply (demo)            RDS, EKS, IAM roles
   2. aws eks update-kubeconfig         kubectl context ci-tf
   3. kubectl apply KEDA 2.21.0         and give its ServiceAccount the KEDA role
   4. kubectl create secret             DATABASE_URL from Terraform, tokens from .env, no AWS keys
@@ -48,7 +50,8 @@ scripts/demo-down.sh
 | EKS Auto Mode, `general-purpose` pool | Same as the hand-built cluster. AWS adds a node when Pods are Pending. The image is amd64 only, and this pool runs amd64. |
 | IRSA for the worker and KEDA | No AWS keys in the cluster. The Secret holds only `DATABASE_URL`, the queue and bucket names, `GITHUB_TOKEN`, and `ANTHROPIC_API_KEY`. |
 | No final snapshot, no backups | Demo data. `destroy` leaves nothing behind and nothing to pay for. |
-| No GitHub deploy role | The worker image is pushed by hand. `.github/workflows/deploy-worker.yml` stays off. |
+| Image build in `demo-up.sh`, not Terraform | A build is an action on new code, not infrastructure that should exist. Terraform stays AWS-only, and the script decides when to build. |
+| No GitHub deploy role | `demo-up.sh` builds and pushes from the laptop. `.github/workflows/deploy-worker.yml` stays off. |
 
 ## Prerequisites
 
@@ -75,63 +78,33 @@ Both scripts refuse to run if `AWS_ACCESS_KEY_ID` is set in the shell.
 `../E2E-SETUP.md`. The GitHub token needs Contents and Pull requests read/write, and Actions read,
 on `agent-demo-inventory`.
 
-## First-time setup
-
-Once. After this, the demo is only `demo-up.sh` and `demo-down.sh`.
-
-### 1. Create the base layer
-
-```bash
-terraform -chdir=terraform/base init
-terraform -chdir=terraform/base plan
-terraform -chdir=terraform/base apply
-terraform -chdir=terraform/base output
-```
-
-Every line in the plan should be `+ create`. `demo-up.sh` also does this on its first run and then
-stops, so the next two steps happen before the cluster is built.
-
-### 2. Push the worker image
-
-The base layer has a new, empty ECR repository, `ci-tf-worker`. Tags are immutable: push `v1`,
-then `v2`, never the same tag twice.
-
-```bash
-REPO=$(terraform -chdir=terraform/base output -raw ecr_repository_url)
-aws ecr get-login-password --region us-west-1 | docker login --username AWS --password-stdin "${REPO%%/*}"
-docker buildx build --platform linux/amd64 -t "$REPO:v1" --push .
-```
-
-`demo-up.sh` deploys the most recently pushed tag. `IMAGE_TAG=v1 scripts/demo-up.sh` picks one.
-
-### 3. Point Railway at this stack
-
-1. IAM console, Users, `ci-tf-api`, Security credentials, Create access key, "Application running
-   outside AWS". It is created in the console so the secret never enters Terraform state.
-2. Railway, the API service, Variables:
-
-   | Variable | Value |
-   | --- | --- |
-   | `SQS_QUEUE_URL` | `terraform -chdir=terraform/base output -raw sqs_queue_url` |
-   | `AWS_REGION` | `us-west-1` |
-   | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The `ci-tf-api` key from step 1 |
-   | `DATABASE_URL` | `terraform -chdir=terraform/demo output -raw database_url`, after the first `demo-up.sh` |
-
-   Saving variables redeploys the service. No `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, or
-   `AWS_S3_BUCKET` on Railway.
-
-From this moment Railway sends to the `ci-tf` queue, not `ci-fix-sqs`. The hand-built worker on
-`ci-fix` stops getting jobs. Delete the hand-built stack whenever you decide
-(`../E2E-SETUP.md`, "Teardown and coming back").
-
 ## Bring the demo up
 
 ```bash
 scripts/demo-up.sh
 ```
 
-About 15 to 20 minutes, almost all of it EKS. Terraform shows its plan and asks for `yes`. The
-script then prints the Pods, the ScaledObject, and the HPA. Check:
+The same command every time. About 20 minutes, almost all of it EKS. Terraform shows each plan and
+asks for `yes`.
+
+**The first run** does three extra things before the cluster:
+
+1. Creates the base layer. Every line in that plan should be `+ create`.
+2. Builds the worker image from the repo root (linux/amd64) and pushes it to the new, empty
+   `ci-tf-worker` repository, tagged with the current git commit, for example `7c4d81f`. A few
+   minutes. Uncommitted changes get a `-dirty-<time>` suffix, since ECR tags are immutable.
+3. Then the demo layer, as on every run.
+
+**Later runs** skip the base layer and the build, and deploy the newest image in ECR.
+
+| Command | Image |
+| --- | --- |
+| `scripts/demo-up.sh` | Newest in ECR. Builds one only if ECR is empty. |
+| `BUILD=1 scripts/demo-up.sh` | Builds and pushes the current commit first. Reuses it if that tag is already in ECR. |
+| `IMAGE_TAG=7c4d81f scripts/demo-up.sh` | That tag. Stops if it is not in ECR. |
+
+At the end the script prints the Pods, the ScaledObject, the HPA, and the values Railway needs.
+Check:
 
 ```bash
 kubectl --context ci-tf -n ci-remediator get pods          # 1 worker Running
@@ -143,7 +116,28 @@ gh workflow run ci.yml -R gavinnhh/agent-demo-inventory --ref main
 A PR on `ci-remediate/<run id>` appears on `agent-demo-inventory` within a few minutes.
 
 Running it again on a stack that is already up is safe. It applies the same state and restarts the
-worker, which is also how to deploy a new image: push `v2`, then `scripts/demo-up.sh`.
+worker. To deploy new worker code: commit, then `BUILD=1 scripts/demo-up.sh`.
+
+### Point Railway at this stack (first run only)
+
+Railway is not needed for the worker to start, so this comes after the first `demo-up.sh`. Until it
+is done, Railway still points at the old values and no CI failure reaches the new queue.
+
+1. IAM console, Users, `ci-tf-api`, Security credentials, Create access key, "Application running
+   outside AWS". It is created in the console so the secret never enters Terraform state.
+2. Railway, the API service, Variables:
+
+   | Variable | Value |
+   | --- | --- |
+   | `SQS_QUEUE_URL` | Printed by `demo-up.sh`, or `terraform -chdir=terraform/base output -raw sqs_queue_url` |
+   | `AWS_REGION` | `us-west-1` |
+   | `DATABASE_URL` | `terraform -chdir=terraform/demo output -raw database_url` |
+   | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The `ci-tf-api` key from step 1 |
+
+   Saving variables redeploys the service. No `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, or
+   `AWS_S3_BUCKET` on Railway.
+
+These values stay the same on every later `demo-up.sh`, so this is done once.
 
 ## Take the demo down
 
@@ -163,7 +157,7 @@ scripts/demo-down.sh --all
 
 Also destroys the base layer: the queue, the log bucket and its logs, the ECR images, and the IAM
 users, including the Railway user's console-created key (`force_destroy`). Coming back means the
-whole first-time setup again: a new image push and new Railway values.
+first run again: `demo-up.sh` rebuilds the image, and Railway needs a new queue URL and access key.
 
 ## State
 
@@ -191,8 +185,10 @@ Override in `base/terraform.tfvars` or `demo/terraform.tfvars`, both gitignored.
 
 | Error | Cause |
 | --- | --- |
-| `Unable to find remote state` or `Unsupported attribute` on `local.base` | The base layer is not applied. Run first-time setup step 1. |
-| `No image in ...ci-tf-worker` | First-time setup step 2. |
+| `Unable to find remote state` or `Unsupported attribute` on `local.base` | The base layer is not applied. `demo-up.sh` applies it when its outputs are missing; check that step did not fail. |
+| `docker is not installed` or `docker buildx is not available` | Start Docker Desktop. The build runs on the first run and with `BUILD=1`. |
+| `Image ...:<tag> is not in ECR` | `IMAGE_TAG` names a tag that was never pushed. Drop it, or use `BUILD=1`. |
+| `docker login` or push `denied` | The AWS CLI is not `gavin-eks`, or Docker's ECR login expired. Rerun; the script logs in each build. |
 | `EntityAlreadyExists` on an IAM user or policy | `name` matches something that already exists. Keep `ci-tf` while the hand-built stack exists. |
 | HPA `TARGETS <unknown>/1` | KEDA cannot read the queue. Check the `keda-operator` ServiceAccount has the `eks.amazonaws.com/role-arn` annotation and the operator was restarted after it: rerun `demo-up.sh`. |
 | Worker log: `AccessDenied` on SQS or S3 | The worker Pod started before its ServiceAccount had the role annotation. `kubectl --context ci-tf -n ci-remediator rollout restart deployment/ci-remediator-worker`. |

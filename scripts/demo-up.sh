@@ -1,8 +1,26 @@
 #!/usr/bin/env bash
 # Bring the demo up: AWS with Terraform, then the cluster with kubectl.
 #
-#   scripts/demo-up.sh             # deploys the newest image in ECR
-#   IMAGE_TAG=v3 scripts/demo-up.sh
+#   scripts/demo-up.sh             # newest image in ECR; builds one if ECR is empty
+#   BUILD=1 scripts/demo-up.sh     # build and push the current commit first
+#   IMAGE_TAG=abc1234 scripts/demo-up.sh
+#
+# Steps:
+#   0. Checks: tools installed, and AWS_ACCESS_KEY_ID not set in this shell (a sourced .env
+#      would make Terraform run as the wrong user). Reads only GITHUB_TOKEN and
+#      ANTHROPIC_API_KEY from .env; every other line in .env is ignored.
+#      First run only: terraform apply on terraform/base (SQS, S3, ECR, IAM, DB password).
+#      Image: builds and pushes the worker image, tagged with the git commit, when ECR is
+#      empty or BUILD=1. Otherwise uses the newest image in ECR. Needs Docker with buildx.
+#   1. terraform apply on terraform/demo: RDS, EKS Auto Mode, IAM roles for the worker and
+#      KEDA. Shows the plan and waits for yes. About 15 minutes.
+#   2. aws eks update-kubeconfig: kubectl context ci-tf.
+#   3. KEDA: install the release manifest, give its ServiceAccount the KEDA role, restart it.
+#   4. Worker Secret: DATABASE_URL, queue, bucket, region from Terraform; GITHUB_TOKEN and
+#      ANTHROPIC_API_KEY from .env. No AWS keys.
+#   5. Worker: ServiceAccount with the worker role, then the Deployment with the ECR image.
+#   6. ScaledObject: scale the worker on SQS depth. Then print Pods, ScaledObject, and HPA,
+#      and the values Railway needs.
 #
 # Needs terraform, aws (logged in as your admin user), kubectl, and .env with GITHUB_TOKEN and
 # ANTHROPIC_API_KEY. Safe to run again: every step applies, nothing is created twice.
@@ -38,22 +56,50 @@ ANTHROPIC_API_KEY_VALUE="$(env_value ANTHROPIC_API_KEY)"
 step "AWS identity (Terraform and kubectl run as this)"
 aws sts get-caller-identity --query Arn --output text
 
-# 1. Base layer, first time only (or after demo-down.sh --all). demo-down.sh leaves it alone.
+# Base layer, first time only (or after demo-down.sh --all). demo-down.sh leaves it alone.
 terraform -chdir="$BASE" init -input=false >/dev/null
 if ! terraform -chdir="$BASE" output -raw ecr_repository_url >/dev/null 2>&1; then
   step "First run: base layer (SQS, S3, ECR, IAM, database password)"
   terraform -chdir="$BASE" apply
-  die "Base layer created. Push the worker image and set up Railway (terraform/README.md, first-time setup), then run this again."
 fi
 
-# Fail before the 15-minute apply if there is nothing to deploy.
 REGION="$(terraform -chdir="$BASE" output -raw region)"
 REPO_URL="$(terraform -chdir="$BASE" output -raw ecr_repository_url)"
 REPO_NAME="${REPO_URL#*/}"
-TAG="${IMAGE_TAG:-$(aws ecr describe-images --region "$REGION" --repository-name "$REPO_NAME" \
-  --query 'sort_by(imageDetails,&imagePushedAt)[-1].imageTags[0]' --output text)}"
-if [ -z "$TAG" ] || [ "$TAG" = "None" ]; then
-  die "No image in $REPO_URL. Push one first: terraform/README.md, 'Push the worker image'."
+
+image_exists() {
+  aws ecr describe-images --region "$REGION" --repository-name "$REPO_NAME" \
+    --image-ids "imageTag=$1" >/dev/null 2>&1
+}
+
+# Tags are immutable in ECR, so a tag is a commit. Uncommitted changes get a unique suffix.
+build_and_push() {
+  command -v docker >/dev/null || die "docker is not installed"
+  docker buildx version >/dev/null 2>&1 || die "docker buildx is not available"
+  TAG="$(git -C "$ROOT" rev-parse --short HEAD)"
+  if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ]; then
+    TAG="$TAG-dirty-$(date +%Y%m%d%H%M%S)"
+  fi
+  if image_exists "$TAG"; then
+    step "Image $TAG is already in ECR. Not rebuilding."
+    return
+  fi
+  step "Build and push $REPO_URL:$TAG (linux/amd64, a few minutes)"
+  aws ecr get-login-password --region "$REGION" \
+    | docker login --username AWS --password-stdin "${REPO_URL%%/*}"
+  docker buildx build --platform linux/amd64 -t "$REPO_URL:$TAG" --push "$ROOT"
+}
+
+# Before the 15-minute apply, so a broken build fails fast.
+NEWEST="$(aws ecr describe-images --region "$REGION" --repository-name "$REPO_NAME" \
+  --query 'sort_by(imageDetails,&imagePushedAt)[-1].imageTags[0]' --output text)"
+if [ -n "${IMAGE_TAG:-}" ]; then
+  TAG="$IMAGE_TAG"
+  image_exists "$TAG" || die "Image $REPO_URL:$TAG is not in ECR"
+elif [ "${BUILD:-}" = 1 ] || [ -z "$NEWEST" ] || [ "$NEWEST" = "None" ]; then
+  build_and_push
+else
+  TAG="$NEWEST"
 fi
 step "Worker image: $REPO_URL:$TAG"
 
@@ -127,6 +173,10 @@ Up. Trigger a failure:
 HPA TARGETS should read 0/1. <unknown>/1 means KEDA cannot read the queue:
   kubectl --context $CONTEXT -n keda logs deploy/keda-operator --tail=50
 
-First time only: Railway needs the values in terraform/README.md, 'Point Railway at this stack'.
-They do not change on later runs.
+Railway, first time only (these do not change on later runs):
+  SQS_QUEUE_URL          $SQS_QUEUE_URL
+  AWS_REGION             $REGION
+  DATABASE_URL           terraform -chdir=terraform/demo output -raw database_url
+  AWS_ACCESS_KEY_ID      an access key for IAM user $(terraform -chdir="$BASE" output -raw api_iam_user),
+  AWS_SECRET_ACCESS_KEY  created once in the IAM console
 EOF
