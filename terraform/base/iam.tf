@@ -41,12 +41,17 @@ resource "aws_iam_policy" "keda" {
 }
 
 # Railway runs outside AWS, so it cannot use a role. It gets an IAM user limited to SendMessage.
-# Create its access key once in the console so the secret is not written to Terraform state.
 resource "aws_iam_user" "api" {
   name = "${var.name}-api"
 
-  # Lets a full teardown delete the user along with that console-created key.
+  # Lets a full teardown delete the user even if a key was also made in the console.
   force_destroy = true
+}
+
+# The secret is stored in the local base state, like the database password. The key lives in
+# the base layer, so Railway keeps working across demo-down.sh and demo-up.sh.
+resource "aws_iam_access_key" "api" {
+  user = aws_iam_user.api.name
 }
 
 resource "aws_iam_user_policy" "api" {

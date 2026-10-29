@@ -6,10 +6,13 @@
 #   IMAGE_TAG=abc1234 scripts/demo-up.sh
 #
 # Steps:
-#   0. Checks: tools installed, and AWS_ACCESS_KEY_ID not set in this shell (a sourced .env
-#      would make Terraform run as the wrong user). Reads only GITHUB_TOKEN and
-#      ANTHROPIC_API_KEY from .env; every other line in .env is ignored.
-#      First run only: terraform apply on terraform/base (SQS, S3, ECR, IAM, DB password).
+#   0. Checks: tools installed, AWS_ACCESS_KEY_ID not set in this shell (a sourced .env would
+#      make Terraform run as the wrong user), and the AWS CLI logged in. If it is not, prints
+#      the one-time `aws configure` steps and stops. Reads only GITHUB_TOKEN and
+#      ANTHROPIC_API_KEY from .env; every other line in .env is ignored. If either is
+#      missing, prints where to create it and stops.
+#      Base layer: terraform apply on terraform/base (SQS, S3, ECR, IAM, DB password, Railway
+#      key), only when its plan has changes. On later runs it prints "No changes."
 #      Image: builds and pushes the worker image, tagged with the git commit, when ECR is
 #      empty or BUILD=1. Otherwise uses the newest image in ECR. Needs Docker with buildx.
 #   1. terraform apply on terraform/demo: RDS, EKS Auto Mode, IAM roles for the worker and
@@ -20,7 +23,7 @@
 #      ANTHROPIC_API_KEY from .env. No AWS keys.
 #   5. Worker: ServiceAccount with the worker role, then the Deployment with the ECR image.
 #   6. ScaledObject: scale the worker on SQS depth. Then print Pods, ScaledObject, and HPA,
-#      and the values Railway needs.
+#      and the five Railway variables, secrets included, ready to paste.
 #
 # Needs terraform, aws (logged in as your admin user), kubectl, and .env with GITHUB_TOKEN and
 # ANTHROPIC_API_KEY. Safe to run again: every step applies, nothing is created twice.
@@ -46,22 +49,54 @@ if [ -n "${AWS_ACCESS_KEY_ID:-}" ]; then
   die "AWS_ACCESS_KEY_ID is set in this shell. Run: unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN"
 fi
 
-env_value() { grep -E "^$1=" "$ROOT/.env" | tail -1 | cut -d= -f2-; }
-[ -f "$ROOT/.env" ] || die ".env not found at $ROOT/.env"
+GITHUB_HELP="GITHUB_TOKEN: a fine-grained token at https://github.com/settings/personal-access-tokens/new
+  Resource owner gavinnhh, Only select repositories: agent-demo-inventory.
+  Permissions: Actions read, Contents read and write, Pull requests read and write.
+  Fine-grained tokens expire; GitHub emails before they do. Regenerate keeps the settings."
+ANTHROPIC_HELP="ANTHROPIC_API_KEY: https://console.anthropic.com/settings/keys, Create Key.
+  Needs credit on the account (Settings, Billing)."
+ENV_HELP="Put it in $ROOT/.env as NAME=value, one per line, no quotes. .env is gitignored.
+Details: E2E-SETUP.md, Step 7."
+
+env_value() { { grep -E "^$1=" "$ROOT/.env" 2>/dev/null || true; } | tail -1 | cut -d= -f2-; }
 GITHUB_TOKEN_VALUE="$(env_value GITHUB_TOKEN)"
 ANTHROPIC_API_KEY_VALUE="$(env_value ANTHROPIC_API_KEY)"
-[ -n "$GITHUB_TOKEN_VALUE" ] || die "GITHUB_TOKEN is empty in .env"
-[ -n "$ANTHROPIC_API_KEY_VALUE" ] || die "ANTHROPIC_API_KEY is empty in .env"
+[ -n "$GITHUB_TOKEN_VALUE" ] || die "GITHUB_TOKEN is missing from .env.
+$GITHUB_HELP
+$ENV_HELP"
+[ -n "$ANTHROPIC_API_KEY_VALUE" ] || die "ANTHROPIC_API_KEY is missing from .env.
+$ANTHROPIC_HELP
+$ENV_HELP"
 
 step "AWS identity (Terraform and kubectl run as this)"
-aws sts get-caller-identity --query Arn --output text
+if ! aws sts get-caller-identity --query Arn --output text; then
+  cat >&2 <<'EOF'
 
-# Base layer, first time only (or after demo-down.sh --all). demo-down.sh leaves it alone.
-terraform -chdir="$BASE" init -input=false >/dev/null
-if ! terraform -chdir="$BASE" output -raw ecr_repository_url >/dev/null 2>&1; then
-  step "First run: base layer (SQS, S3, ECR, IAM, database password)"
-  terraform -chdir="$BASE" apply
+The AWS CLI is not logged in. Set it up once on this machine:
+  1. AWS console, IAM, Users, gavin-eks (an admin user, never root), Security credentials,
+     Create access key, "Command Line Interface (CLI)". The secret is shown only once.
+  2. aws configure
+       AWS Access Key ID:     the key ID from step 1
+       AWS Secret Access Key: the secret from step 1
+       Default region name:   us-west-1
+       Default output format: json
+  3. aws sts get-caller-identity     # should end in :user/gavin-eks
+Then run this script again. Details: E2E-SETUP.md, "Before you start: log the AWS CLI in".
+EOF
+  exit 1
 fi
+
+# Base layer: applied only when its plan has changes, which is the first run, after
+# demo-down.sh --all, or after an edit to terraform/base. demo-down.sh leaves it alone.
+step "Base layer (SQS, S3, ECR, IAM, database password, Railway key)"
+terraform -chdir="$BASE" init -input=false >/dev/null
+rc=0
+terraform -chdir="$BASE" plan -input=false -detailed-exitcode >/dev/null || rc=$?
+case "$rc" in
+  0) echo "No changes." ;;
+  2) terraform -chdir="$BASE" apply ;;
+  *) die "terraform plan failed in terraform/base" ;;
+esac
 
 REGION="$(terraform -chdir="$BASE" output -raw region)"
 REPO_URL="$(terraform -chdir="$BASE" output -raw ecr_repository_url)"
@@ -173,10 +208,10 @@ Up. Trigger a failure:
 HPA TARGETS should read 0/1. <unknown>/1 means KEDA cannot read the queue:
   kubectl --context $CONTEXT -n keda logs deploy/keda-operator --tail=50
 
-Railway, first time only (these do not change on later runs):
-  SQS_QUEUE_URL          $SQS_QUEUE_URL
-  AWS_REGION             $REGION
-  DATABASE_URL           terraform -chdir=terraform/demo output -raw database_url
-  AWS_ACCESS_KEY_ID      an access key for IAM user $(terraform -chdir="$BASE" output -raw api_iam_user),
-  AWS_SECRET_ACCESS_KEY  created once in the IAM console
+Railway variables. Set once; they stay the same until demo-down.sh --all:
+DATABASE_URL=$DATABASE_URL
+AWS_REGION=$REGION
+SQS_QUEUE_URL=$SQS_QUEUE_URL
+AWS_ACCESS_KEY_ID=$(terraform -chdir="$BASE" output -raw api_access_key_id)
+AWS_SECRET_ACCESS_KEY=$(terraform -chdir="$BASE" output -raw api_secret_access_key)
 EOF

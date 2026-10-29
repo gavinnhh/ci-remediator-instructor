@@ -27,7 +27,7 @@ On `demo-down.sh`, the run history in Postgres is lost. The archived logs in S3 
 
 ```text
 scripts/demo-up.sh
-  0. terraform apply (base)            first run only
+  0. terraform apply (base)            only when its plan has changes, e.g. the first run
      docker buildx --push              when ECR is empty or BUILD=1, tagged with the git commit
   1. terraform apply (demo)            RDS, EKS, IAM roles
   2. aws eks update-kubeconfig         kubectl context ci-tf
@@ -95,7 +95,8 @@ asks for `yes`.
    minutes. Uncommitted changes get a `-dirty-<time>` suffix, since ECR tags are immutable.
 3. Then the demo layer, as on every run.
 
-**Later runs** skip the base layer and the build, and deploy the newest image in ECR.
+**Later runs** print "No changes." for the base layer, skip the build, and deploy the newest image
+in ECR. After an edit under `terraform/base`, the script shows that plan and asks for `yes` first.
 
 | Command | Image |
 | --- | --- |
@@ -103,8 +104,8 @@ asks for `yes`.
 | `BUILD=1 scripts/demo-up.sh` | Builds and pushes the current commit first. Reuses it if that tag is already in ECR. |
 | `IMAGE_TAG=7c4d81f scripts/demo-up.sh` | That tag. Stops if it is not in ECR. |
 
-At the end the script prints the Pods, the ScaledObject, the HPA, and the values Railway needs.
-Check:
+At the end the script prints the Pods, the ScaledObject, the HPA, and the five Railway variables
+with their real values, secrets included. Check:
 
 ```bash
 kubectl --context ci-tf -n ci-remediator get pods          # 1 worker Running
@@ -123,19 +124,23 @@ worker. To deploy new worker code: commit, then `BUILD=1 scripts/demo-up.sh`.
 Railway is not needed for the worker to start, so this comes after the first `demo-up.sh`. Until it
 is done, Railway still points at the old values and no CI failure reaches the new queue.
 
-1. IAM console, Users, `ci-tf-api`, Security credentials, Create access key, "Application running
-   outside AWS". It is created in the console so the secret never enters Terraform state.
-2. Railway, the API service, Variables:
+Railway, the API service, Variables, Raw Editor: paste the five `NAME=value` lines from the end of
+the `demo-up.sh` output.
 
-   | Variable | Value |
-   | --- | --- |
-   | `SQS_QUEUE_URL` | Printed by `demo-up.sh`, or `terraform -chdir=terraform/base output -raw sqs_queue_url` |
-   | `AWS_REGION` | `us-west-1` |
-   | `DATABASE_URL` | `terraform -chdir=terraform/demo output -raw database_url` |
-   | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The `ci-tf-api` key from step 1 |
+| Variable | Source |
+| --- | --- |
+| `DATABASE_URL` | `terraform -chdir=terraform/demo output -raw database_url` |
+| `AWS_REGION` | `us-west-1` |
+| `SQS_QUEUE_URL` | `terraform -chdir=terraform/base output -raw sqs_queue_url` |
+| `AWS_ACCESS_KEY_ID` | `terraform -chdir=terraform/base output -raw api_access_key_id` |
+| `AWS_SECRET_ACCESS_KEY` | `terraform -chdir=terraform/base output -raw api_secret_access_key` |
 
-   Saving variables redeploys the service. No `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, or
-   `AWS_S3_BUCKET` on Railway.
+The access key belongs to IAM user `ci-tf-api`, which may only call `SendMessage` on the queue.
+Terraform creates it, so its secret is in `base/terraform.tfstate`, next to the database password.
+Do not create another key for this user in the console.
+
+Saving variables redeploys the service. No `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, or
+`AWS_S3_BUCKET` on Railway.
 
 These values stay the same on every later `demo-up.sh`, so this is done once.
 
@@ -156,13 +161,14 @@ scripts/demo-down.sh --all
 ```
 
 Also destroys the base layer: the queue, the log bucket and its logs, the ECR images, and the IAM
-users, including the Railway user's console-created key (`force_destroy`). Coming back means the
-first run again: `demo-up.sh` rebuilds the image, and Railway needs a new queue URL and access key.
+users and the Railway access key. Coming back means the first run again: `demo-up.sh` rebuilds the
+image, and Railway needs all five variables again, since the queue URL, key, and password are new.
 
 ## State
 
 Each layer keeps local state: `base/terraform.tfstate` and `demo/terraform.tfstate`. Both are
-gitignored. The base state holds the database password, and the demo layer reads it from there.
+gitignored. The base state holds the database password and the Railway access key, and the demo
+layer reads the password from there.
 
 Do not delete either file while its layer exists. Without it Terraform no longer knows what it
 created, and `destroy` cannot clean up. For a team, move both to an S3 backend with locking.

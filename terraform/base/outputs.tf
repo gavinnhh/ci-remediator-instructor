@@ -37,8 +37,18 @@ output "keda_policy_arn" {
 }
 
 output "api_iam_user" {
-  description = "Create an access key for this user in the console. Put it on Railway."
-  value       = aws_iam_user.api.name
+  value = aws_iam_user.api.name
+}
+
+output "api_access_key_id" {
+  description = "AWS_ACCESS_KEY_ID for Railway."
+  value       = aws_iam_access_key.api.id
+}
+
+output "api_secret_access_key" {
+  description = "AWS_SECRET_ACCESS_KEY for Railway."
+  value       = aws_iam_access_key.api.secret
+  sensitive   = true
 }
 
 output "db_password" {

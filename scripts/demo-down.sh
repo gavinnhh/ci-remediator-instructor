@@ -32,7 +32,8 @@ if [ -n "${AWS_ACCESS_KEY_ID:-}" ]; then
 fi
 
 step "AWS identity"
-aws sts get-caller-identity --query Arn --output text
+aws sts get-caller-identity --query Arn --output text \
+  || die "The AWS CLI is not logged in. Run 'aws configure' with a gavin-eks access key, region us-west-1. Steps: scripts/demo-up.sh prints them, or E2E-SETUP.md, 'Before you start: log the AWS CLI in'."
 
 # 1. Optional cleanup inside the cluster. Removing the workloads first lets Auto Mode drain its
 # nodes. If the cluster is already unreachable, skip it: destroy still removes everything.
