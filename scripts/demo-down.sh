@@ -59,9 +59,9 @@ if [ "$ALL" = true ]; then
   cat <<'EOF'
 
 ==> Full teardown: the base layer too.
-This deletes the SQS queue, the S3 log bucket with its logs, the ECR images, and the IAM users,
-including the Railway user's access key. Coming back means pushing the image again and
-updating SQS_QUEUE_URL and the access key on Railway.
+This deletes the SQS queue, the S3 log bucket with its logs, the ECR images, the IAM users,
+the Railway access key, and the database password. Coming back: demo-up.sh rebuilds the image,
+then paste all five Railway variables it prints, since the queue, key, and password are new.
 EOF
   terraform -chdir="$BASE" init -input=false >/dev/null
   terraform -chdir="$BASE" destroy

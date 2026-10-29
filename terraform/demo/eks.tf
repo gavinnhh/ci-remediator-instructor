@@ -40,4 +40,9 @@ module "eks" {
 
   # The OIDC provider for IRSA: the worker and KEDA get AWS access from their ServiceAccounts.
   enable_irsa = true
+
+  # EKS already encrypts Secrets with an AWS-owned key. The module's own KMS key costs money and
+  # lingers 30 days after each destroy. Enabling it later replaces the cluster.
+  create_kms_key            = false
+  cluster_encryption_config = {}
 }
